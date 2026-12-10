@@ -96,14 +96,19 @@ describe('Restaurant API business logic', () => {
     expect(res.status).toBe(403);
   });
 
-  it('refuse un 2e caissier actif', async () => {
+  it('autorise plusieurs caissiers actifs', async () => {
     User.findById.mockResolvedValue({ id: 9, nom: 'Eve', login: 'eve', role: null, statut_compte: 'en_attente', role_demande: 'caissier' });
     User.findAll.mockResolvedValue([
       { id: 1, role: 'caissier', statut_compte: 'actif' },
       { id: 9, role: null, statut_compte: 'en_attente' },
     ]);
+    User.update.mockResolvedValue({ id: 9, nom: 'Eve', login: 'eve', role: 'caissier', role_demande: null, statut_compte: 'actif' });
 
-    await expect(userService.validate(9, 'caissier', 99)).rejects.toMatchObject({ statusCode: 409, message: 'Un compte caissier actif existe déjà' });
+    const result = await userService.validate(9, 'caissier', 99);
+
+    expect(result.role).toBe('caissier');
+    expect(result.statut_compte).toBe('actif');
+    expect(User.update).toHaveBeenCalledWith(9, expect.objectContaining({ role: 'caissier', statut_compte: 'actif' }));
   });
 
   it('calcule l’addition avec remise et plafond appliqué', async () => {
