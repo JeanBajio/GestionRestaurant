@@ -1,0 +1,41 @@
+const authService = require('../services/authService');
+const asyncHandler = require('../utils/asyncHandler');
+
+const authController = {
+  register: asyncHandler(async (req, res) => {
+    const user = await authService.register(req.body);
+    res.status(201).json({
+      message: 'Compte créé avec succès. En attente de validation.',
+      user: {
+        id: user.id,
+        nom: user.nom,
+        login: user.login,
+        statut_compte: user.statut_compte,
+        role: user.role,
+      },
+    });
+  }),
+
+  login: asyncHandler(async (req, res) => {
+    const data = await authService.login(req.body);
+    res.status(200).json(data);
+  }),
+
+  me: asyncHandler(async (req, res) => {
+    const user = await authService.getCurrentUser(req.user.id);
+    res.status(200).json({ user });
+  }),
+
+  changePassword: asyncHandler(async (req, res) => {
+    const result = await authService.changePassword({
+      userId: req.user.id,
+      ancien_mot_de_passe: req.body.ancien_mot_de_passe,
+      nouveau_mot_de_passe: req.body.nouveau_mot_de_passe,
+      oldPassword: req.body.oldPassword,
+      newPassword: req.body.newPassword,
+    });
+    res.status(200).json(result);
+  }),
+};
+
+module.exports = authController;
