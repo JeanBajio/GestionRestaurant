@@ -221,6 +221,7 @@ Les écrans **Connexion** et **Inscription** proposent un bouton officiel **Cont
 6. Redémarrez l'API et le serveur Vite. Pour une version de production, relancez `npm run build` (la variable `VITE_*` est intégrée au build).
 
 > Le secret client n'est pas utilisé : l'application emploie le flux « Sign in with Google » à base de jeton d'identité.
+> Ne placez jamais ce secret dans `client/.env` : toute variable préfixée `VITE_` est intégrée au bundle JavaScript et donc publique. Le client secret reste dans Google Cloud Console (ou, pour un futur flux serveur, dans `server/.env` sans préfixe `VITE_`).
 
 ### Migration d'une base existante
 
@@ -357,6 +358,7 @@ Règles principales :
 | Le port 5000 est déjà utilisé | Modifiez `PORT` dans `server/.env` et le proxy dans `client/vite.config.ts`. |
 | Les images des plats ne s'affichent pas | Vérifiez que `server/uploads/items/` est présent et que `UPLOAD_PATH=uploads` est correct. |
 | Page blanche ou erreurs CORS | Vérifiez `VITE_API_URL` (client) et `CLIENT_URL` (serveur). |
+| « La connexion Google n'est pas configurée sur le serveur » | Renseignez `GOOGLE_CLIENT_ID` dans `server/.env`, puis **redémarrez l'API** : les variables d'environnement ne sont lues qu'au démarrage. |
 | `npm install` échoue sur `sharp` | Mettez à jour Node.js (20+) puis relancez l'installation. |
 
 ## Documentation
