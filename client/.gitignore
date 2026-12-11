@@ -32,3 +32,9 @@ next-env.d.ts
 # fichiers générés par `tsc -b` à partir de vite.config.ts
 /vite.config.js
 /vite.config.d.ts
+
+# Playwright
+/playwright-report/
+/test-results/
+/blob-report/
+/playwright/.cache/

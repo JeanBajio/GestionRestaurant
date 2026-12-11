@@ -8,7 +8,11 @@ CREATE TABLE users (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   nom VARCHAR(150) NOT NULL,
   login VARCHAR(100) NOT NULL,
-  mot_de_passe_hash VARCHAR(255) NOT NULL,
+  email VARCHAR(190) NULL,
+  google_id VARCHAR(255) NULL,
+  avatar_url VARCHAR(500) NULL,
+  -- NULL pour les comptes créés uniquement avec Google (aucun mot de passe local).
+  mot_de_passe_hash VARCHAR(255) NULL,
   role ENUM('admin', 'serveur', 'cuisinier', 'caissier') NULL,
   role_demande ENUM('serveur', 'cuisinier', 'caissier') NULL,
   statut_compte ENUM('en_attente', 'actif', 'inactif') NOT NULL DEFAULT 'en_attente',
@@ -16,7 +20,9 @@ CREATE TABLE users (
   bloque_jusqua DATETIME NULL,
   cree_le TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  UNIQUE KEY uk_users_login (login)
+  UNIQUE KEY uk_users_login (login),
+  UNIQUE KEY uk_users_email (email),
+  UNIQUE KEY uk_users_google_id (google_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE categories (

@@ -1,3 +1,4 @@
+const bcrypt = require('bcrypt');
 const authService = require('../src/services/authService');
 const userService = require('../src/services/userService');
 const User = require('../src/models/user');
@@ -19,6 +20,7 @@ jest.mock('../src/config/db', () => ({
 
 jest.mock('../src/models/user', () => ({
   findByLogin: jest.fn(),
+  findByEmail: jest.fn(),
   findById: jest.fn(),
   findAll: jest.fn(),
   create: jest.fn(),
@@ -48,25 +50,43 @@ describe('Restaurant API business logic', () => {
   });
 
   it('inscription valide avec poste demandé', async () => {
+    User.findByEmail.mockResolvedValue(null);
     User.findByLogin.mockResolvedValue(null);
-    User.create.mockResolvedValue({ id: 42, nom: 'Alice', login: 'alice', role: null, role_demande: 'serveur', statut_compte: 'en_attente' });
+    User.create.mockResolvedValue({ id: 42, nom: 'Alice', login: 'alice', email: 'alice@example.com', role: null, role_demande: 'serveur', statut_compte: 'en_attente' });
 
-    const result = await authService.register({ nom: 'Alice', login: 'alice', mot_de_passe: 'motdepasse', role_demande: 'serveur' });
+    const result = await authService.register({ nom: 'Alice', email: 'alice@example.com', login: 'alice', mot_de_passe: 'motdepasse', role_demande: 'serveur' });
 
     expect(result.role_demande).toBe('serveur');
-    expect(User.create).toHaveBeenCalledWith(expect.objectContaining({ role_demande: 'serveur' }));
+    expect(User.create).toHaveBeenCalledWith(expect.objectContaining({ role_demande: 'serveur', email: 'alice@example.com' }));
     expect(auditService.log).toHaveBeenCalled();
     expect(sockets.emitUserRegistered).toHaveBeenCalledWith(expect.objectContaining({ userId: 42 }));
   });
 
   it('refuse un rôle admin demandé à l\'inscription', async () => {
-    await expect(authService.register({ nom: 'Alice', login: 'alice', mot_de_passe: 'motdepasse', role_demande: 'admin' })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(authService.register({ nom: 'Alice', email: 'alice@example.com', login: 'alice', mot_de_passe: 'motdepasse', role_demande: 'admin' })).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('refuse une adresse e-mail déjà utilisée', async () => {
+    User.findByEmail.mockResolvedValue({ id: 2, email: 'alice@example.com' });
+
+    await expect(authService.register({ nom: 'Alice', email: 'alice@example.com', mot_de_passe: 'motdepasse', role_demande: 'serveur' })).rejects.toMatchObject({ statusCode: 409, message: 'Cette adresse e-mail est déjà utilisée' });
   });
 
   it('refuse un login déjà utilisé', async () => {
+    User.findByEmail.mockResolvedValue(null);
     User.findByLogin.mockResolvedValue({ id: 2, login: 'alice' });
 
-    await expect(authService.register({ nom: 'Alice', login: 'alice', mot_de_passe: 'motdepasse', role_demande: 'serveur' })).rejects.toMatchObject({ statusCode: 409, message: 'Ce login est déjà utilisé' });
+    await expect(authService.register({ nom: 'Alice', email: 'alice@example.com', login: 'alice', mot_de_passe: 'motdepasse', role_demande: 'serveur' })).rejects.toMatchObject({ statusCode: 409, message: 'Ce login est déjà utilisé' });
+  });
+
+  it('connecte un compte avec son adresse e-mail', async () => {
+    User.findByEmail.mockResolvedValue({ id: 3, nom: 'Alice', login: 'alice', email: 'alice@example.com', role: 'serveur', statut_compte: 'actif', mot_de_passe_hash: 'hash', bloque_jusqua: null, tentatives_echec: 0 });
+    jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
+
+    const session = await authService.login({ email: 'alice@example.com', mot_de_passe: 'motdepasse' });
+
+    expect(User.findByEmail).toHaveBeenCalledWith('alice@example.com');
+    expect(session.user).toMatchObject({ id: 3, email: 'alice@example.com', role: 'serveur' });
   });
 
   it('refuse login d\'un compte en attente', async () => {

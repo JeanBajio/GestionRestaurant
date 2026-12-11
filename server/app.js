@@ -7,13 +7,32 @@ const errorHandler = require('./src/middleware/errorHandler');
 
 const app = express();
 
-app.use(cors({ origin: env.clientUrl, credentials: true }));
+// En développement, Vite peut être ouvert via localhost ou 127.0.0.1.
+const allowedDevOrigins = new Set([
+  env.clientUrl,
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true;
+  if (origin === env.clientUrl) return true;
+  return env.nodeEnv === 'development' && allowedDevOrigins.has(origin);
+};
+
+app.use(cors({
+  origin(origin, callback) {
+    return callback(null, isAllowedOrigin(origin));
+  },
+  credentials: true,
+}));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 app.use('/uploads', (req, res, next) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  res.setHeader('Access-Control-Allow-Origin', env.clientUrl);
+  if (req.headers.origin && isAllowedOrigin(req.headers.origin)) {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+  }
   res.setHeader('Cache-Control', 'public, max-age=86400');
   next();
 }, (req, res, next) => {

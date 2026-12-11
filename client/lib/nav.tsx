@@ -5,6 +5,11 @@ export function usePathname() {
   return useLocation().pathname
 }
 
+/** Query string de la route courante (inclut le `?`), via l'état du routeur. */
+export function useSearch() {
+  return useLocation().search
+}
+
 export function useRouter() {
   const navigate = useNavigate()
   return {

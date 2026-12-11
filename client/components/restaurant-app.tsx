@@ -1,12 +1,25 @@
 "use client"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Link, usePathname, useRouter } from "@/lib/nav"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
+import { Link, usePathname, useRouter, useSearch } from "@/lib/nav"
 import { io } from "socket.io-client"
-import { Activity, ArrowDownToLine, ArrowLeft, Bell, BookOpen, ChefHat, ChevronDown, CircleDollarSign, ClipboardList, Clock3, Coffee, FileText, LayoutDashboard, LogOut, Menu, Plus, Receipt, Settings, ShieldCheck, ShoppingBag, Sparkles, Table2, Users, UtensilsCrossed, X } from "lucide-react"
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
-import { api, formatAr, roles, statusInfo, type Category, type Item, type Order, type OrderStatus, type Payment, type Role, type Table, type User } from "@/lib/api"
+import { Activity, ArrowDownToLine, ArrowLeft, Bell, BookOpen, ChefHat, ChevronDown, CircleDollarSign, ClipboardList, Clock3, LayoutDashboard, LogOut, Plus, Receipt, Settings, ShieldCheck, ShoppingBag, Sparkles, Table2, Users, UtensilsCrossed, X } from "lucide-react"
+import { api, formatAr, roles, statusInfo, type AuditEntry, type Category, type Item, type Order, type OrderStatus, type Payment, type Role, type Table, type User } from "@/lib/api"
 import { useAuth } from "@/lib/auth-context"
+import { canAccessRoute, homeForRole, isGuestOnlyRoute, isKnownRoute, resolveNextPath, rolesForRoute } from "@/lib/authorization"
+import { useAuditQuery, useBillQuery, useCategoriesQuery, useDailyRevenueQuery, useHistoryOrdersQuery, useHistoryPaymentsQuery, useMenuQuery, useMonthlyRevenueQuery, useOrdersQuery, usePaymentsQuery, useTablesQuery, useTodayRevenueQuery, useUsersQuery } from "@/lib/queries"
+import { AdminTablesTable, AuditTable, HistoryOrdersTable, HistoryPaymentsTable, RecentOrdersTable, RevenuePaymentsTable, StaffTable } from "@/components/restaurant-tables"
+import { HistoryFilterBar } from "@/components/history-filter-bar"
+import { useHistoryFiltersUrl, type HistoryTab } from "@/lib/history-filters"
+import { RegistrationForm } from "@/components/registration-form"
+import { LoginForm } from "@/components/login-form"
+import { RouteSkeleton, ChartSkeleton, type RouteSkeletonVariant } from "@/components/ui/skeleton"
+import { Select } from "@/components/ui/select"
+import { Tooltip } from "@/components/ui/tooltip"
 import { toast } from "sonner"
+
+// Recharts est chargé uniquement quand la page Recettes est affichée.
+const RevenueChart = lazy(() => import("@/components/revenue-chart"))
 
 const NOTIF_SOUND_KEY = "notif_sound_enabled"
 export function isNotifSoundEnabled() {
@@ -41,17 +54,42 @@ export function playNotifSound() {
   } catch { /* son indisponible */ }
 }
 
+// Tableaux vides stables : évite de recréer une référence à chaque rendu,
+// ce qui invaliderait inutilement les modèles internes de TanStack Table.
+const EMPTY_ITEMS: Item[] = []
+const EMPTY_CATEGORIES: Category[] = []
+const EMPTY_TABLES: Table[] = []
+const EMPTY_ORDERS: Order[] = []
+const EMPTY_PAYMENTS: Payment[] = []
+const EMPTY_USERS: User[] = []
+const EMPTY_AUDIT: AuditEntry[] = []
+const EMPTY_DAILY: Array<{ day: string; total: number }> = []
+const EMPTY_MONTHLY: Array<{ month: string; total: number }> = []
+
+type BillLine = {
+  id?: number
+  itemId?: number
+  quantity: number
+  unitPrice: number
+  note?: string
+  nom?: string
+  name?: string
+  total?: number
+}
+
+// La visibilité de chaque entrée est déduite de la table RBAC centralisée
+// (`canAccessRoute` dans lib/authorization.ts), pas dupliquée ici.
 const nav = [
-  { label: "Tableau de bord", href: "/tableau-de-bord", icon: LayoutDashboard, roles: ["admin"] },
-  { label: "Salle", href: "/salle", icon: UtensilsCrossed, roles: ["serveur"] },
-  { label: "Cuisine", href: "/cuisine", icon: ChefHat, roles: ["cuisinier"] },
-  { label: "Caisse", href: "/caisse", icon: CircleDollarSign, roles: ["caissier"] },
-  { label: "Historique", href: "/historique", icon: ClipboardList, roles: ["admin", "caissier"] },
-  { label: "Recettes", href: "/recettes", icon: Activity, roles: ["admin", "caissier"] },
-  { label: "Carte & plats du jour", href: "/admin/carte", icon: BookOpen, roles: ["admin"] },
-  { label: "Tables", href: "/admin/tables", icon: Table2, roles: ["admin"] },
-  { label: "Personnel", href: "/admin/personnel", icon: Users, roles: ["admin"] },
-  { label: "Journal", href: "/admin/journal", icon: ShieldCheck, roles: ["admin"] },
+  { label: "Tableau de bord", href: "/tableau-de-bord", icon: LayoutDashboard },
+  { label: "Salle", href: "/salle", icon: UtensilsCrossed },
+  { label: "Cuisine", href: "/cuisine", icon: ChefHat },
+  { label: "Caisse", href: "/caisse", icon: CircleDollarSign },
+  { label: "Historique", href: "/historique", icon: ClipboardList },
+  { label: "Recettes", href: "/recettes", icon: Activity },
+  { label: "Carte & plats du jour", href: "/admin/carte", icon: BookOpen },
+  { label: "Tables", href: "/admin/tables", icon: Table2 },
+  { label: "Personnel", href: "/admin/personnel", icon: Users },
+  { label: "Journal", href: "/admin/journal", icon: ShieldCheck },
 ] as const
 const roleName: Record<Role, string> = { admin: "Administrateur", serveur: "Serveur", cuisinier: "Cuisine", caissier: "Caissier" }
 export function useLiveRefresh(onRefresh?: () => void) {
@@ -62,11 +100,8 @@ export function useLiveRefresh(onRefresh?: () => void) {
   }, [onRefresh])
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const publicRoutes = new Set(["/", "/connexion", "/inscription", "/en-attente", "/reinitialiser"])
-      if (publicRoutes.has(window.location.pathname)) return
-    }
-
+    // Aucun socket tant qu'il n'y a pas de session validée. Les écrans publics
+    // (connexion / inscription) n'ont pas d'utilisateur, donc rien ne s'ouvre.
     if (!user || !token || typeof window === "undefined") return
 
     const apiOrigin = (typeof import.meta !== "undefined" ? (import.meta as any).env?.VITE_API_URL : undefined) ?? "http://localhost:5000/api"
@@ -224,60 +259,163 @@ function ConfirmDialog({ open, title, message, confirmLabel = "Se déconnecter",
     </div>
   )
 }
-function Metric({ label, value, hint, icon: Icon, tone = "orange" }: { label: string; value: string; hint: string; icon: typeof Activity; tone?: string }) { return <Panel className="metric"><div className={`metric-icon ${tone}`}><Icon /></div><span className="muted small">{label}</span><strong>{value}</strong><small>{hint}</small></Panel> }
-function RequireRole({ children, roles: allowed }: { children: React.ReactNode; roles: Role[] }) {
-  const { user, loading } = useAuth();
-  const router = useRouter();
+function ResetPasswordDialog({ open, userName, onCancel, onConfirm }: { open: boolean; userName: string; onCancel: () => void; onConfirm: (password: string) => Promise<void> }) {
+  const [password, setPassword] = useState("")
+  const [confirmation, setConfirmation] = useState("")
+  const [busy, setBusy] = useState(false)
+  const inputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
-    if (loading) return
-    if (!user) {
-      if (typeof window !== "undefined") router.replace("/connexion")
-      return
-    }
-    if (user.status === "en_attente") {
-      if (typeof window !== "undefined") router.replace("/en-attente")
-      return
-    }
-    if (!allowed.includes(user.role)) {
-      const next = user.role === "admin" ? "/tableau-de-bord" : user.role === "serveur" ? "/salle" : user.role === "cuisinier" ? "/cuisine" : "/caisse"
-      if (typeof window !== "undefined") router.replace(next)
-    }
-  }, [allowed, loading, router, user])
+    if (!open) return
+    setPassword("")
+    setConfirmation("")
+    setBusy(false)
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 50)
+    return () => window.clearTimeout(timer)
+  }, [open])
 
-  if (loading) return <div className="loading">Chargement de votre espace…</div>
-  if (!user) return <div className="loading">Chargement de votre espace…</div>
-  if (user.status === "en_attente") return null
+  if (!open) return null
+
+  const fieldStyle = { display: "flex", flexDirection: "column" as const, gap: 7, fontSize: 10, fontWeight: 700, color: "#656159", margin: "13px 0" }
+  const inputStyle = { width: "100%", height: 42, border: "1px solid #e8e5df", borderRadius: 8, padding: "0 12px", background: "#fbfaf8", fontSize: 13 }
+
+  const submit = async () => {
+    if (password.length < 8) {
+      toast.error("Le mot de passe doit contenir au moins 8 caractères.")
+      return
+    }
+    if (password !== confirmation) {
+      toast.error("Les deux mots de passe ne correspondent pas.")
+      return
+    }
+    setBusy(true)
+    try {
+      await onConfirm(password)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="confirm-dialog-overlay" onClick={onCancel}>
+      <div className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="reset-password-title" onClick={(event) => event.stopPropagation()}>
+        <Panel className="confirm-dialog-card">
+          <h3 id="reset-password-title">Réinitialiser le mot de passe</h3>
+          <p>Définissez un nouveau mot de passe pour <b>{userName}</b>. Communiquez-le à la personne concernée ; elle pourra le changer après sa connexion.</p>
+          <label style={fieldStyle}>
+            Nouveau mot de passe
+            <input ref={inputRef} type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="8 caractères minimum" style={inputStyle} />
+          </label>
+          <label style={fieldStyle}>
+            Confirmer le mot de passe
+            <input type="password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void submit() }} placeholder="Répétez le mot de passe" style={inputStyle} />
+          </label>
+          <div className="confirm-dialog-actions">
+            <button type="button" className="outline-btn" onClick={onCancel} disabled={busy}>Annuler</button>
+            <button type="button" className="primary-btn" onClick={() => void submit()} disabled={busy}>{busy ? "Réinitialisation…" : "Réinitialiser"}</button>
+          </div>
+        </Panel>
+      </div>
+    </div>
+  )
+}
+function Metric({ label, value, hint, icon: Icon, tone = "orange" }: { label: string; value: string; hint: string; icon: typeof Activity; tone?: string }) { return <Panel className="metric"><div className={`metric-icon ${tone}`}><Icon /></div><span className="muted small">{label}</span><strong>{value}</strong><small>{hint}</small></Panel> }
+/**
+ * Défense en profondeur : la garde globale gère déjà la redirection. Ce
+ * composant empêche simplement d'afficher un contenu protégé si l'état
+ * d'authentification venait à changer entre deux rendus.
+ */
+function RequireRole({ children, roles: allowed }: { children: React.ReactNode; roles: Role[] }) {
+  const { user, loading } = useAuth();
+
+  if (loading || !user) return <div className="loading">Chargement de votre espace…</div>
+  if (user.status !== "actif") return null
   if (!allowed.includes(user.role)) return null
   return <>{children}</>
 }
 export default function RestaurantApp() {
-  const path = usePathname(); const router = useRouter(); const { user, token, signIn, signOut, has, loading } = useAuth()
-  const [category, setCategory] = useState(1); const [table, setTable] = useState(1); const [basket, setBasket] = useState<{ id: number; qty: number; note: string }[]>([]); const [refresh, setRefresh] = useState(0); const [tab, setTab] = useState("Commandes"); const [discount, setDiscount] = useState(0); const [soundOn, setSoundOn] = useState<boolean>(() => isNotifSoundEnabled()); const [tax, setTax] = useState(0); const [method, setMethod] = useState("Espèces")
-  const [items, setItems] = useState<Item[]>([])
-  const [categories, setCategories] = useState<Category[]>([])
-  const [tables, setTables] = useState<Table[]>([])
-  const [orders, setOrders] = useState<Order[]>([])
-  const [payments, setPayments] = useState<Payment[]>([])
-  const [users, setUsers] = useState<User[]>([])
-  const [audit, setAudit] = useState<Array<{ id: number; date: string; user: string; action: string; detail: string }>>([])
-  const [dataLoading, setDataLoading] = useState(true)
+  const path = usePathname(); const search = useSearch(); const router = useRouter(); const { user, token, signOut, has, loading, sessionExpired } = useAuth()
+  const queryClient = useQueryClient()
+  const [category, setCategory] = useState(1); const [table, setTable] = useState(1); const [basket, setBasket] = useState<{ id: number; qty: number; note: string }[]>([]); const [discount, setDiscount] = useState(0); const [soundOn, setSoundOn] = useState<boolean>(() => isNotifSoundEnabled()); const [tax, setTax] = useState(0); const [method, setMethod] = useState("Espèces")
   const [revenuePeriod, setRevenuePeriod] = useState<"week" | "month" | "year">("week")
-  const [historyFilters, setHistoryFilters] = useState<{ from: string; to: string; table: string; statut: string }>({ from: "", to: "", table: "", statut: "" })
-  const [cashBill, setCashBill] = useState<{ tableId: number; tableNumber: number; items: Array<{ id?: number; itemId?: number; quantity: number; unitPrice: number; note?: string; nom?: string; name?: string; total?: number }>; total: number } | null>(null)
-  const [historyOrders, setHistoryOrders] = useState<Order[]>([])
-  const [historyPayments, setHistoryPayments] = useState<Payment[]>([])
-  const [dailyRevenue, setDailyRevenue] = useState<Array<{ day: string; total: number }>>([])
-  const [monthlyRevenue, setMonthlyRevenue] = useState<Array<{ month: string; total: number }>>([])
-  const [todayRevenue, setTodayRevenue] = useState<number>(0)
+  const { values: historyFilters, update: updateHistoryFilters, reset: resetHistoryFilters } = useHistoryFiltersUrl()
+  const tab: HistoryTab = historyFilters.tab
   const [receiptDetails, setReceiptDetails] = useState<Payment | null>(null)
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false)
   const [logoutDialogMessage, setLogoutDialogMessage] = useState("")
+  const [resetPasswordTarget, setResetPasswordTarget] = useState<User | null>(null)
   const [photoUploadingId, setPhotoUploadingId] = useState<number | null>(null)
   const photoInputRefs = useRef<Record<number, HTMLInputElement | null>>({})
 
-  const bump = useCallback(() => setRefresh((value) => value + 1), [])
+  const isAuthenticated = Boolean(user && token)
+  const isAdmin = user?.role === "admin"
+  const canViewFinance = user?.role === "admin" || user?.role === "caissier"
+  const canViewHistory = canViewFinance
+  const isCaisse = path === "/caisse"
+  const route = path || "/"
+
+  const historyParams = useMemo(() => {
+    const params: { from?: string; to?: string; date?: string; table?: string; statut?: string } = {}
+    if (historyFilters.from) params.from = historyFilters.from
+    if (historyFilters.to) params.to = historyFilters.to
+    if (historyFilters.table) params.table = historyFilters.table
+    if (historyFilters.statut) params.statut = historyFilters.statut
+    return params
+  }, [historyFilters])
+
+  const revenueRange = useMemo(() => {
+    const to = new Date().toISOString().slice(0, 10)
+    const from = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    return { from, to }
+  }, [])
+  const currentYear = useMemo(() => new Date().getFullYear(), [])
+
+  // Toutes les lectures passent par TanStack Query : cache partagé, déduplication
+  // des requêtes et revalidation automatique (focus, reconnexion, socket).
+  const menuQuery = useMenuQuery(isAuthenticated)
+  const categoriesQuery = useCategoriesQuery(isAuthenticated)
+  const tablesQuery = useTablesQuery(isAuthenticated)
+  const ordersQuery = useOrdersQuery(isAuthenticated)
+  const usersQuery = useUsersQuery(isAuthenticated && isAdmin)
+  const paymentsQuery = usePaymentsQuery(isAuthenticated && canViewFinance)
+  const auditQuery = useAuditQuery(isAuthenticated && isAdmin)
+  const historyOrdersQuery = useHistoryOrdersQuery(historyParams, isAuthenticated && canViewHistory)
+  const historyPaymentsQuery = useHistoryPaymentsQuery(historyParams, isAuthenticated && canViewHistory)
+  const todayRevenueQuery = useTodayRevenueQuery(isAuthenticated && canViewFinance)
+  const dailyRevenueQuery = useDailyRevenueQuery(revenueRange.from, revenueRange.to, isAuthenticated && canViewFinance)
+  const monthlyRevenueQuery = useMonthlyRevenueQuery(currentYear, isAuthenticated && canViewFinance)
+  const billQuery = useBillQuery(table, isAuthenticated && isCaisse)
+
+  const items = menuQuery.data ?? EMPTY_ITEMS
+  const categories = categoriesQuery.data ?? EMPTY_CATEGORIES
+  const tables = tablesQuery.data ?? EMPTY_TABLES
+  const orders = ordersQuery.data ?? EMPTY_ORDERS
+  const users = usersQuery.data ?? EMPTY_USERS
+  const payments = paymentsQuery.data ?? EMPTY_PAYMENTS
+  const audit = auditQuery.data ?? EMPTY_AUDIT
+  const historyOrders = historyOrdersQuery.data ?? EMPTY_ORDERS
+  const historyPayments = historyPaymentsQuery.data ?? EMPTY_PAYMENTS
+  const cashBill = billQuery.data ?? null
+  const todayRevenue = todayRevenueQuery.data ?? 0
+  const dailyRevenue = dailyRevenueQuery.data ?? EMPTY_DAILY
+  const monthlyRevenue = monthlyRevenueQuery.data ?? EMPTY_MONTHLY
+
+  // On attend les jeux de données indispensables à la route courante avant de
+  // peindre l'interface : évite un flash de valeurs vides au premier chargement.
+  const requiredQueries: Array<{ isLoading: boolean }> = [menuQuery, categoriesQuery, tablesQuery, ordersQuery]
+  if (isAdmin) requiredQueries.push(usersQuery, auditQuery)
+  if (canViewFinance) requiredQueries.push(paymentsQuery, todayRevenueQuery, dailyRevenueQuery, monthlyRevenueQuery)
+  if (canViewHistory) requiredQueries.push(historyOrdersQuery, historyPaymentsQuery)
+  if (isCaisse) requiredQueries.push(billQuery)
+  const dataLoading = isAuthenticated && requiredQueries.some((query) => query.isLoading)
+
+  const bump = useCallback(() => {
+    // Invalidation globale : toutes les vues (tables, dashboard, caisse,
+    // historique, recettes) repartent d'un cache cohérent après une action.
+    void queryClient.invalidateQueries()
+  }, [queryClient])
   useLiveRefresh(bump)
+
 
   const tableOptions = useMemo(() => tables.map((t) => ({ id: t.id, number: t.number })), [tables])
   const validPayments = useMemo(() => (historyPayments.length ? historyPayments.filter((p) => p.status === "valide") : payments.filter((p) => p.status === "valide")), [historyPayments, payments])
@@ -328,21 +466,6 @@ export default function RestaurantApp() {
   const confirmLogout = useCallback(() => {
     setLogoutDialogOpen(false)
     signOut()
-    if (typeof window !== "undefined") {
-      setItems([])
-      setCategories([])
-      setTables([])
-      setOrders([])
-      setUsers([])
-      setPayments([])
-      setAudit([])
-      setHistoryOrders([])
-      setHistoryPayments([])
-      setDailyRevenue([])
-      setMonthlyRevenue([])
-      setTodayRevenue(0)
-      setCashBill(null)
-    }
   }, [signOut])
 
   const handlePhotoUpload = useCallback(async (itemId: number, file: File | null) => {
@@ -447,107 +570,6 @@ export default function RestaurantApp() {
     }
   }, [bump, items])
 
-  useEffect(() => {
-    if (!user || !token || ["/", "/connexion", "/inscription", "/en-attente", "/reinitialiser"].includes(path)) {
-      setItems([])
-      setCategories([])
-      setTables([])
-      setOrders([])
-      setUsers([])
-      setPayments([])
-      setAudit([])
-      setTodayRevenue(0)
-      setDailyRevenue([])
-      setMonthlyRevenue([])
-      setDataLoading(false)
-      return
-    }
-
-    const isAdmin = user.role === "admin"
-    const canViewFinance = user.role === "admin" || user.role === "caissier"
-
-    let active = true
-    setDataLoading(true)
-    Promise.all([
-      api.menu.list(),
-      api.categories.list(),
-      api.tables.list(),
-      api.orders.list(),
-      isAdmin ? api.users.list() : Promise.resolve([]),
-      canViewFinance ? api.history.payments() : Promise.resolve([]),
-      isAdmin ? api.audit.list() : Promise.resolve([]),
-      canViewFinance ? api.revenue.today() : Promise.resolve(0),
-      canViewFinance ? api.revenue.list({ from: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), to: new Date().toISOString().slice(0, 10) }) : Promise.resolve([]),
-      canViewFinance ? api.revenue.monthly(new Date().getFullYear()) : Promise.resolve([]),
-    ])
-      .then(([menuItems, categoryList, tableList, orderList, userList, paymentList, auditList, todayTotal, revenueDaily, revenueMonthly]) => {
-        if (!active) return
-        setItems(menuItems)
-        setCategories(categoryList)
-        setTables(tableList)
-        setOrders(orderList)
-        setUsers(userList)
-        setPayments(paymentList)
-        setAudit(auditList)
-        setTodayRevenue(todayTotal)
-        setDailyRevenue(revenueDaily)
-        setMonthlyRevenue(revenueMonthly)
-        setDataLoading(false)
-      })
-      .catch((error) => {
-        if (!active) return
-        setDataLoading(false)
-        toast.error(error instanceof Error ? error.message : "Erreur de chargement des données")
-      })
-
-    return () => { active = false }
-  }, [path, user, token, refresh])
-
-  useEffect(() => {
-    if (!user || !token || ["/", "/connexion", "/inscription", "/en-attente", "/reinitialiser"].includes(path) || path !== "/caisse") {
-      setCashBill(null)
-      return
-    }
-
-    void api.bills.forTable(table)
-      .then((bill) => setCashBill(bill))
-      .catch(() => setCashBill(null))
-  }, [path, user, token, table, refresh])
-
-  useEffect(() => {
-    if (!user || !token || ["/", "/connexion", "/inscription", "/en-attente", "/reinitialiser"].includes(path)) {
-      setHistoryOrders([])
-      setHistoryPayments([])
-      return
-    }
-
-    const params: { from?: string; to?: string; date?: string; table?: string; statut?: string } = {}
-    if (historyFilters.from) params.from = historyFilters.from
-    if (historyFilters.to) params.to = historyFilters.to
-    if (historyFilters.table) params.table = historyFilters.table
-    if (historyFilters.statut) params.statut = historyFilters.statut
-
-    const canViewHistory = user.role === "admin" || user.role === "caissier"
-    if (!canViewHistory) {
-      setHistoryOrders([])
-      setHistoryPayments([])
-      return
-    }
-
-    Promise.all([
-      api.history.orders(params),
-      api.history.payments(params),
-    ])
-      .then(([ordersResult, paymentsResult]) => {
-        setHistoryOrders(ordersResult)
-        setHistoryPayments(paymentsResult)
-      })
-      .catch(() => {
-        setHistoryOrders([])
-        setHistoryPayments([])
-      })
-  }, [path, user, token, historyFilters, refresh])
-
   const visibleOrders = useMemo(() => [...orders].sort((a, b) => Number(a.createdAt) - Number(b.createdAt)), [orders])
   const route = path || "/"
   const title = nav.find(n => n.href === route)?.label || (route === "/reinitialiser" ? "Mot de passe" : route.startsWith("/recu") ? "Reçu de paiement" : "Connexion")
@@ -559,57 +581,73 @@ export default function RestaurantApp() {
   }
   const roleStart = user?.role === "admin" ? "/tableau-de-bord" : user?.role === "serveur" ? "/salle" : user?.role === "cuisinier" ? "/cuisine" : "/caisse"
   const doSend = () => { if (!basket.length) { toast.error("Ajoutez au moins un article à la commande."); return } void api.orders.create({ tableId: table, waiterId: user?.id || 1, status: "envoyee", lines: basket.map(x => ({ itemId: x.id, quantity: x.qty, note: x.note, unitPrice: items.find(i => i.id === x.id)?.price || 0 })) }).then(() => { setBasket([]); bump(); toast.success("Commande envoyée en cuisine") }).catch((error) => toast.error(error instanceof Error ? error.message : "Impossible d’envoyer la commande")) }
-  const sidebar = <><div className="brand"><div className="brand-mark"><UtensilsCrossed /></div><div><b>Vary<span>&</span>Co</b><small>GESTION RESTAURANT</small></div></div><div className="restaurant-label">ESPACE ÉQUIPE</div><nav>{nav.filter(n => user && (n.roles as readonly string[]).includes(user.role)).map(item => <Link key={item.href} href={item.href} className={`nav-link ${route === item.href ? "active" : ""}`}><item.icon /><span>{item.label}</span>{item.label === "Cuisine" && orders.filter(o => ["envoyee", "recue", "en_preparation"].includes(o.status)).length > 0 && <i className="nav-count" />}</Link>)}</nav><div className="sidebar-bottom"><div className="online"><i /> Serveur local actif</div><button className="user-chip" onClick={() => router.push("/reinitialiser")}><div className="avatar">{user?.name.slice(0,1)}</div><span><b>{user?.name}</b><small>{user ? roleName[user.role] : ""}</small></span><ChevronDown /></button><button className="logout" onClick={requestLogout}><LogOut /> Se déconnecter</button></div></>
-  const shell = (content: React.ReactNode) => <div className="app-shell"><aside className="sidebar">{sidebar}</aside><main className="main"><header className="topbar"><button className="mobile-menu" aria-label="Ouvrir le menu"><Menu /></button><div><span className="crumb">Vary&Co <span>/</span> {title}</span></div><div className="topbar-right"><span className="date-label">{new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long" }).format(new Date())}</span><button className="icon-button" aria-label="Notifications"><Bell /><i /></button><div className="avatar small-avatar">{user?.name.slice(0,1)}</div></div></header><div className="content">{content}</div><nav className="mobile-nav">{nav.filter(n => user && (n.roles as readonly string[]).includes(user.role)).slice(0,5).map(n => <Link key={n.href} href={n.href} className={route === n.href ? "active" : ""}><n.icon /><small>{n.label.split(" ")[0]}</small></Link>)}</nav></main></div>
+  const sidebar = <><div className="brand"><div className="brand-mark"><UtensilsCrossed /></div><div><b>Vary<span>&</span>Co</b><small>GESTION RESTAURANT</small></div></div><div className="restaurant-label">ESPACE ÉQUIPE</div><nav>{nav.filter(n => canAccessRoute(user, n.href)).map(item => <Link key={item.href} href={item.href} className={`nav-link ${route === item.href ? "active" : ""}`}><item.icon /><span>{item.label}</span>{item.label === "Cuisine" && orders.filter(o => ["envoyee", "recue", "en_preparation"].includes(o.status)).length > 0 && <i className="nav-count" />}</Link>)}</nav><div className="sidebar-bottom"><div className="online"><i /> Serveur local actif</div><button className="user-chip" onClick={() => router.push("/reinitialiser")}><div className="avatar">{user?.name.slice(0,1)}</div><span><b>{user?.name}</b><small>{user ? roleName[user.role] : ""}</small></span><ChevronDown /></button><button className="logout" onClick={requestLogout}><LogOut /> Se déconnecter</button></div></>
+  const shell = (content: React.ReactNode) => <div className="app-shell"><aside className="sidebar">{sidebar}</aside><main className="main"><header className="topbar"><button className="mobile-menu" aria-label="Ouvrir le menu"><Menu /></button><div><span className="crumb">Vary&Co <span>/</span> {title}</span></div><div className="topbar-right"><span className="date-label">{new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long" }).format(new Date())}</span><button className="icon-button" aria-label="Notifications"><Bell /><i /></button><div className="avatar small-avatar">{user?.name.slice(0,1)}</div></div></header><div className="content">{content}</div><nav className="mobile-nav">{nav.filter(n => canAccessRoute(user, n.href)).slice(0,5).map(n => <Link key={n.href} href={n.href} className={route === n.href ? "active" : ""}><n.icon /><small>{n.label.split(" ")[0]}</small></Link>)}</nav></main></div>
   const heading = (eyebrow: string, headingText: string, desc: string, action?: React.ReactNode) => <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{headingText}</h1><p>{desc}</p></div>{action}</div>
   const [registrationSubmitted, setRegistrationSubmitted] = useState(false)
-  const [selectedRegistrationRole, setSelectedRegistrationRole] = useState<"serveur" | "caissier" | "cuisinier">("serveur")
-  const login = <div className="login-screen"><div className="login-brand"><div className="brand-mark"><UtensilsCrossed /></div><span>Vary<span>&</span>Co</span></div><div className="login-layout"><div className="login-copy"><span className="eyebrow">BONJOUR ET TONGASOA</span><h1>Le service,<br/><em>en toute sérénité.</em></h1><p>Bienvenue chez Vary&Co : chaque commande suit son chemin, de la salle à la caisse.</p><div className="login-decoration"><span>MAHALEO</span><span>•</span><span>MIARAKA</span></div></div><Panel className="login-card"><div className="login-card-top"><span className="eyebrow">ESPACE ÉQUIPE</span><h2>Connexion</h2><p>Entrez vos identifiants pour continuer.</p></div><label>Identifiant<input id="login" placeholder="ex. miora" /></label><label>Mot de passe<input id="password" type="password" placeholder="••••••••" /></label><div className="forgot" onClick={() => router.push("/reinitialiser")}>Mot de passe oublié ?</div><button className="primary-btn full" onClick={() => void signIn((document.getElementById("login") as HTMLInputElement)?.value || "")}>Se connecter <span>→</span></button><div className="signup-note">Pas encore de compte ? <button onClick={() => router.push("/inscription")}>Créer un compte</button></div></Panel></div><footer className="login-footer">© 2026 Vary&Co <span>·</span> Une belle équipe, un service fluide.</footer></div>
-  const registration = <div className="login-screen"><div className="login-brand"><div className="brand-mark"><UtensilsCrossed /></div><span>Vary<span>&</span>Co</span></div><div className="login-layout"><div className="login-copy"><span className="eyebrow">REJOIGNEZ L'ÉQUIPE</span><h1>Une place à table,<br/><em>pour chacun.</em></h1><p>Créez votre compte, l'administrateur valide votre accès.</p><div className="login-decoration"><span>MAHALEO</span><span>•</span><span>MIARAKA</span></div></div><Panel className="login-card"><div className="login-card-top"><span className="eyebrow">ESPACE ÉQUIPE</span><h2>Créer un compte</h2><p>Remplissez vos informations pour demander l’accès.</p></div><label>Nom complet<input id="register-name" placeholder="ex. Andry Rakoto" /></label><label>Identifiant<input id="register-login" placeholder="ex. arakoto" /></label><label>Mot de passe<input id="register-password" type="password" placeholder="8 caractères minimum" /></label><label>Confirmer le mot de passe<input id="register-confirm-password" type="password" placeholder="Confirmez votre mot de passe" /></label><div className="role-choice-block"><span className="eyebrow">VOTRE POSTE</span><div className="role-choice-row"><button type="button" className={`role-choice-btn ${selectedRegistrationRole === "serveur" ? "selected" : ""}`} data-role="serveur" onClick={() => setSelectedRegistrationRole("serveur")}>Serveur</button><button type="button" className={`role-choice-btn ${selectedRegistrationRole === "caissier" ? "selected" : ""}`} data-role="caissier" onClick={() => setSelectedRegistrationRole("caissier")}>Caissier</button><button type="button" className={`role-choice-btn ${selectedRegistrationRole === "cuisinier" ? "selected" : ""}`} data-role="cuisinier" onClick={() => setSelectedRegistrationRole("cuisinier")}>Cuisinier</button></div></div><button className="primary-btn full" onClick={() => {
-      const name = (document.getElementById("register-name") as HTMLInputElement | null)?.value?.trim() || ""
-      const loginValue = (document.getElementById("register-login") as HTMLInputElement | null)?.value?.trim() || ""
-      const passwordValue = (document.getElementById("register-password") as HTMLInputElement | null)?.value || ""
-      const confirmPasswordValue = (document.getElementById("register-confirm-password") as HTMLInputElement | null)?.value || ""
-
-      if (!name || !loginValue || !passwordValue || !confirmPasswordValue) {
-        toast.error("Tous les champs sont requis.")
-        return
-      }
-      if (passwordValue.length < 8) {
-        toast.error("Le mot de passe doit contenir au moins 8 caractères.")
-        return
-      }
-      if (passwordValue !== confirmPasswordValue) {
-        toast.error("Les mots de passe ne correspondent pas.")
-        return
-      }
-      if (!selectedRegistrationRole || !["serveur", "caissier", "cuisinier"].includes(selectedRegistrationRole)) {
-        toast.error("Choisissez votre poste.")
-        return
-      }
-
-      void api.auth.register(name, loginValue, passwordValue, selectedRegistrationRole)
-        .then(() => {
-          toast.success("Votre demande a bien été envoyée.")
-          setRegistrationSubmitted(true)
-        })
-        .catch((error) => {
-          toast.error(error instanceof Error ? error.message : "Impossible de créer le compte")
-        })
-    }}>Créer mon compte <span>→</span></button><div className="signup-note">Déjà un compte ? <button onClick={() => router.push("/connexion")}>Se connecter</button></div></Panel></div><footer className="login-footer">© 2026 Vary&Co <span>·</span> Une belle équipe, un service fluide.</footer></div>
+  const login = <div className="login-screen"><div className="login-brand"><div className="brand-mark"><UtensilsCrossed /></div><span>Vary<span>&</span>Co</span></div><div className="login-layout"><div className="login-copy"><span className="eyebrow">BONJOUR ET TONGASOA</span><h1>Le service,<br/><em>en toute sérénité.</em></h1><p>Bienvenue chez Vary&Co : chaque commande suit son chemin, de la salle à la caisse.</p><div className="login-decoration"><span>MAHALEO</span><span>•</span><span>MIARAKA</span></div></div><Panel className="login-card"><LoginForm onGoToRegister={() => router.push("/inscription")} onForgotPassword={() => router.push("/reinitialiser")} /></Panel></div><footer className="login-footer">© 2026 Vary&Co <span>·</span> Une belle équipe, un service fluide.</footer></div>
+  const registration = <div className="login-screen registration-fixed h-screen overflow-hidden"><div className="login-brand"><div className="brand-mark"><UtensilsCrossed /></div><span>Vary<span>&</span>Co</span></div><div className="login-layout"><div className="login-copy"><span className="eyebrow">REJOIGNEZ L'ÉQUIPE</span><h1>Une place à table,<br/><em>pour chacun.</em></h1><p>Créez votre compte, l'administrateur valide votre accès.</p><div className="login-decoration"><span>MAHALEO</span><span>•</span><span>MIARAKA</span></div></div><RegistrationForm onSubmitted={() => setRegistrationSubmitted(true)} onGoToLogin={() => router.push("/connexion")} /></div><footer className="login-footer">© 2026 Vary&Co <span>·</span> Une belle équipe, un service fluide.</footer></div>
   const registrationSuccess = <div className="center-screen"><Panel className="await-card"><div className="await-icon"><Clock3 /></div><span className="eyebrow">DEMANDE ENVOYÉE</span><h1>Demande envoyée</h1><p>Votre compte sera actif dès que l’administrateur l’aura validé. Vous pourrez alors vous connecter.</p><button className="primary-btn" onClick={() => router.push("/connexion")}>Retour à la connexion</button></Panel></div>
 
-  useEffect(() => {
-    const publicRoutes = new Set(["/", "/connexion", "/inscription", "/en-attente", "/reinitialiser"])
-    if (!user && !publicRoutes.has(route) && !loading && typeof window !== "undefined") {
-      router.replace("/connexion")
-    }
-  }, [loading, route, router, user])
+  // Garde d'autorisation centralisée : une seule décision de redirection par
+  // rendu. Elle couvre l'absence de session, la session expirée, le compte en
+  // attente, les routes inconnues et le RBAC par rôle.
+  const guardRedirect = useMemo(() => {
+    if (loading) return null
 
-  if (loading) return <div className="loading">Chargement de votre espace…</div>
+    if (!user) {
+      if (isGuestOnlyRoute(route)) return null
+      const params = new URLSearchParams()
+      const isReturnable = route !== "/en-attente" && route !== "/reinitialiser"
+      if (isReturnable) params.set("next", `${route}${search}`)
+      if (sessionExpired) params.set("reason", "session")
+      const query = params.toString()
+      return `/connexion${query ? `?${query}` : ""}`
+    }
+
+    // Compte non validé : uniquement l'écran d'attente.
+    if (user.status === "en_attente") {
+      return route === "/en-attente" ? null : "/en-attente"
+    }
+
+    // Compte désactivé : la session sera invalidée par /auth/me ; on renvoie
+    // immédiatement vers la connexion.
+    if (user.status !== "actif") {
+      return "/connexion?reason=disabled"
+    }
+
+    // Un utilisateur connecté n'a rien à faire sur les écrans de visite : on
+    // honore d'abord `?next=` (retour après connexion), sinon on le renvoie
+    // vers l'accueil de son rôle.
+    if (isGuestOnlyRoute(route)) {
+      return resolveNextPath(new URLSearchParams(search).get("next"), user)
+    }
+
+    // Route inconnue ou écran d'attente alors que le compte est actif.
+    if (!isKnownRoute(route) || route === "/en-attente") {
+      return homeForRole(user.role)
+    }
+
+    // RBAC : l'utilisateur doit posséder l'un des rôles de la route.
+    const allowed = rolesForRoute(route)
+    if (allowed && !allowed.includes(user.role)) {
+      return homeForRole(user.role)
+    }
+
+    return null
+  }, [loading, route, search, sessionExpired, user])
+
+  useEffect(() => {
+    if (!guardRedirect) return
+    router.replace(guardRedirect)
+  }, [guardRedirect, router])
+
+  // Tant qu'une redirection est décidée, on n'affiche pas le contenu de la
+  // route (évite le clignotement d'un écran interdit ou de la page de login).
+  if (loading || guardRedirect) return <div className="loading">Chargement de votre espace…</div>
   if (route === "/connexion" || route === "/") return login
   if (route === "/inscription") return registrationSubmitted ? registrationSuccess : registration
-  if (route === "/en-attente") return <div className="center-screen"><Panel className="await-card"><div className="await-icon"><Clock3 /></div><span className="eyebrow">COMPTE EN ATTENTE</span><h1>Un petit instant…</h1><p>Votre demande est bien reçue. Un administrateur doit valider votre compte et vous attribuer un rôle avant votre première connexion.</p><button className="primary-btn" onClick={signOut}>Se déconnecter</button></Panel></div>
+  if (route === "/en-attente") return <div className="center-screen"><Panel className="await-card"><div className="await-icon"><Clock3 /></div><span className="eyebrow">COMPTE EN ATTENTE</span><h1>Un petit instant…</h1><p>Votre demande est bien reçue. Un administrateur doit valider votre compte et vous attribuer un rôle avant votre première connexion.</p><button className="primary-btn" onClick={() => signOut()}>Se déconnecter</button></Panel></div>
   if (route === "/reinitialiser") return <div className="center-screen"><Panel className="await-card"><button className="back-link" onClick={() => router.back()}><ArrowLeft /> Retour</button><div className="eyebrow">SÉCURITÉ DU COMPTE</div><h1>Changer mon mot de passe</h1><p>Choisissez un mot de passe d&apos;au moins 8 caractères.</p><label>Ancien mot de passe<input id="old-password" type="password" placeholder="••••••••" /></label><label>Nouveau mot de passe<input id="new-password" type="password" placeholder="8 caractères minimum" /></label><button className="primary-btn full" onClick={() => {
   const oldPassword = (document.getElementById("old-password") as HTMLInputElement | null)?.value || ""
   const newPassword = (document.getElementById("new-password") as HTMLInputElement | null)?.value || ""
@@ -638,20 +676,88 @@ export default function RestaurantApp() {
     return null
   }
   let content: React.ReactNode
-  if (route === "/tableau-de-bord") content = <RequireRole roles={["admin"]}>{<>{heading(new Intl.DateTimeFormat('fr-FR',{weekday:'long',day:'numeric',month:'long',year:'numeric'}).format(new Date()).toUpperCase(), `Bonjour, ${user?.name?.split(' ')[0] || 'Andry'}`, "Voici ce qui se passe au restaurant aujourd’hui.", <button className="outline-btn" onClick={() => toast("Actualisation terminée")}>↻ Actualiser</button>)}<div className="metric-grid"><Metric icon={ShoppingBag} label="Commandes aujourd’hui" value={String(orders.length)} hint="Commandes chargées"/><Metric icon={CircleDollarSign} label="Recette du jour" value={money(payments.filter(p=>p.status==="valide").reduce((a,p)=>a+p.amount,0))} hint="Paiements validés" tone="green"/><Metric icon={Table2} label="Tables occupées" value={`${orders.filter(o=>!["payee","annulee"].includes(o.status)).length} / ${tables.length}`} hint={`${Math.max(tables.length - orders.filter(o=>!["payee","annulee"].includes(o.status)).length, 0)} tables disponibles`} tone="blue"/><Metric icon={Users} label="En attente" value={`${users.filter(u=>u.status==="en_attente").length}`} hint="Demandes à valider" tone="purple"/></div><div className="dashboard-grid"><Panel><div className="panel-heading"><div><h3>Commandes récentes</h3><p>Suivi du service en temps réel</p></div><Link href="/historique">Tout voir →</Link></div><div className="table-wrap"><table><thead><tr><th>COMMANDE</th><th>TABLE</th><th>SERVEUR</th><th>HEURE</th><th>STATUT</th></tr></thead><tbody>{visibleOrders.map(o=><tr key={o.id}><td className="bold">#{o.id}</td><td>Table {o.tableId}</td><td>{users.find(u=>u.id===o.waiterId)?.name || "Serveur"}</td><td>{new Date(o.createdAt).toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit"})}</td><td><StatusBadge status={o.status}/></td></tr>)}</tbody></table></div></Panel><Panel className="quick-panel"><div className="panel-heading"><div><h3>Accès rapides</h3><p>Gérez votre établissement</p></div><Settings /></div>{nav.filter(n=>(n.roles as readonly string[]).includes("admin") && n.href!=="/tableau-de-bord").slice(0,4).map(n=><Link className="quick-link" href={n.href} key={n.href}><n.icon/><span>{n.label}</span><b>→</b></Link>)}</Panel></div></>}</RequireRole>
+  if (route === "/tableau-de-bord") content = <RequireRole roles={["admin"]}>{<>{heading(new Intl.DateTimeFormat('fr-FR',{weekday:'long',day:'numeric',month:'long',year:'numeric'}).format(new Date()).toUpperCase(), `Bonjour, ${user?.name?.split(' ')[0] || 'Andry'}`, "Voici ce qui se passe au restaurant aujourd’hui.", <button className="outline-btn" onClick={() => toast("Actualisation terminée")}>↻ Actualiser</button>)}<div className="metric-grid"><Metric icon={ShoppingBag} label="Commandes aujourd’hui" value={String(orders.length)} hint="Commandes chargées"/><Metric icon={CircleDollarSign} label="Recette du jour" value={money(payments.filter(p=>p.status==="valide").reduce((a,p)=>a+p.amount,0))} hint="Paiements validés" tone="green"/><Metric icon={Table2} label="Tables occupées" value={`${orders.filter(o=>!["payee","annulee"].includes(o.status)).length} / ${tables.length}`} hint={`${Math.max(tables.length - orders.filter(o=>!["payee","annulee"].includes(o.status)).length, 0)} tables disponibles`} tone="blue"/><Metric icon={Users} label="En attente" value={`${users.filter(u=>u.status==="en_attente").length}`} hint="Demandes à valider" tone="purple"/></div><div className="dashboard-grid"><Panel><div className="panel-heading"><div><h3>Commandes récentes</h3><p>Suivi du service en temps réel</p></div><Link href="/historique">Tout voir →</Link></div><RecentOrdersTable orders={visibleOrders} users={users} tables={tables} /></Panel><Panel className="quick-panel"><div className="panel-heading"><div><h3>Accès rapides</h3><p>Gérez votre établissement</p></div><Settings /></div>{nav.filter(n => canAccessRoute(user, n.href) && n.href !== "/tableau-de-bord").slice(0,4).map(n=><Link className="quick-link" href={n.href} key={n.href}><n.icon/><span>{n.label}</span><b>→</b></Link>)}</Panel></div></>}</RequireRole>
   else if (route === "/salle") content = <RequireRole roles={["serveur"]}>{<>{heading("SERVICE EN SALLE", `Bonjour ${user?.name?.split(' ')[0] || ''}`.trim(), "Choisissez une table et composez votre commande.", <span className="live-indicator"><i/> En direct</span>)}<div className="room-layout"><div className="room-main"><Panel><div className="panel-heading"><div><h3>Votre salle</h3><p>{tables.length} tables · sélectionnez pour commander</p></div><div className="legend"><i className="free"/> Libre <i className="busy"/> Occupée</div></div><div className="table-grid">{tables.map(t=>{ const occupied=orders.some(o=>o.tableId===t.id&&!['payee','annulee'].includes(o.status)); return <button key={t.id} onClick={()=>setTable(t.id)} className={`table-tile ${occupied?"occupied":""} ${table===t.id?"selected":""}`}><Table2/><b>Table {t.number}</b><small>{occupied?"Occupée":"Libre"} · {t.seats} places</small></button> })}</div></Panel><Panel><div className="panel-heading"><div><h3>La carte</h3><p>Ajoutez vos articles à la commande · Table {table}</p></div></div><div className="category-tabs">{categories.map(c=><button key={c.id} className={category===c.id?"selected":""} onClick={()=>setCategory(c.id)}>{c.name}</button>)}</div><div className="menu-grid">{items.filter(i=>i.categoryId===category&&i.available).map(i=><article className="menu-item" key={i.id}><div className="menu-photo" style={{backgroundImage:`url(${i.image})`}}>{i.special&&<span className="special-tag"><Sparkles/> Plat du jour</span>}</div><div className="menu-item-info"><div><b>{i.name}</b><small>{i.description}</small></div><strong>{money(i.price)}</strong><button className="add-item" aria-label={`Ajouter ${i.name}`} onClick={()=>setBasket(prev=>prev.some(x=>x.id===i.id)?prev.map(x=>x.id===i.id?{...x,qty:x.qty+1}:x):[...prev,{id:i.id,qty:1,note:""}])}><Plus/></button></div></article>)}</div></Panel></div><aside className="order-sidebar"><Panel className="basket"><div className="panel-heading"><div><h3>Nouvelle commande</h3><p>Table {table}</p></div><span className="basket-count">{basket.reduce((a,b)=>a+b.qty,0)}</span></div>{basket.length?basket.map(x=>{const item=items.find(i=>i.id===x.id)!;return <div className="basket-line" key={x.id}><div className="basket-row"><b>{item.name}</b><strong>{money(item.price*x.qty)}</strong></div><div className="basket-controls"><button onClick={()=>setBasket(v=>v.map(row=>row.id===x.id?{...row,qty:Math.max(1,row.qty-1)}:row))}>−</button><span>{x.qty}</span><button onClick={()=>setBasket(v=>v.map(row=>row.id===x.id?{...row,qty:row.qty+1}:row))}>+</button><input aria-label={`Note pour ${item.name}`} placeholder="Note cuisine…" value={x.note} onChange={e=>setBasket(v=>v.map(row=>row.id===x.id?{...row,note:e.target.value}:row))}/><button className="remove" onClick={()=>setBasket(v=>v.filter(row=>row.id!==x.id))}><X/></button></div></div>}):<div className="empty-state"><ShoppingBag/><b>Votre commande est vide</b><span>Ajoutez des plats depuis la carte.</span></div>}<div className="basket-total"><span>Sous-total</span><b>{money(basket.reduce((a,x)=>a+(items.find(i=>i.id===x.id)?.price||0)*x.qty,0))}</b></div><button className="primary-btn full touch-btn" onClick={doSend}>Envoyer en cuisine <span>→</span></button></Panel><Panel><div className="panel-heading"><div><h3>Prêtes à servir</h3><p>Vos commandes terminées</p></div><span className="basket-count green-count">{visibleOrders.filter(o=>o.status==="pret").length}</span></div>{visibleOrders.filter(o=>o.status==="pret").map(o=><div className="ready-card" key={o.id}><div><b>Table {o.tableId}</b><small>Commande #{o.id}</small></div><button className="small-primary" onClick={()=>pushStatus(o,"servie")}>Servie</button></div>)}</Panel></aside></div></>}</RequireRole>
   else if (route === "/cuisine") content = <RequireRole roles={["cuisinier"]}>{<>{heading("POSTE CUISINE", `Bonjour ${user?.name?.split(' ')[0] || ''}`.trim(), "Les commandes sont classées de la plus ancienne à la plus récente.", <span className="live-indicator"><i/> En direct</span>)}<div className="kitchen-alert"><Bell/><span><b>Nouvelle commande reçue</b><small>La commande la plus récente est affichée depuis la base · Table {orders[0]?.tableId ?? 1}</small></span><button onClick={()=>{ const next = !isNotifSoundEnabled(); setNotifSoundEnabled(next); setSoundOn(next); if (next) playNotifSound(); toast.success(next ? "Son des notifications activé" : "Son des notifications désactivé"); }}>{soundOn ? "Son activé" : "Activer le son"}</button></div><div className="kitchen-board">{["envoyee","recue","en_preparation","pret"].map(st=>{const list=visibleOrders.filter(o=>o.status===st);return <div className="kitchen-column" key={st}><div className="column-title"><span className={`column-dot ${statusInfo[st as OrderStatus].color}`}/><b>{statusInfo[st as OrderStatus].label}</b><span>{list.length}</span></div>{list.map(o=><Panel className="kitchen-card" key={o.id}><div className="kitchen-card-head"><div><b>Table {o.tableId}</b><small>Commande #{o.id} · {users.find(u=>u.id===o.waiterId)?.name || "Serveur"}</small></div><span className="wait-time"><Clock3/> {Math.max(1,Math.floor((Date.now()-o.createdAt)/60000))} min</span></div><OrderLines order={o} items={items} prices={user.role!=="cuisinier"}/>{o.status!=="pret"&&<button className="primary-btn full touch-btn" onClick={()=>pushStatus(o,o.status==="envoyee"?"recue":o.status==="recue"?"en_preparation":"pret")}>{o.status==="envoyee"?"Accuser réception":o.status==="recue"?"En préparation":"Marquer prête"} <span>→</span></button>}</Panel>)}</div>})}</div><Panel className="exhausted-panel"><div><b>Un article est épuisé ?</b><small>Il sera retiré immédiatement de la carte salle.</small></div><select aria-label="Choisir un article épuisé"><option>Choisir un article…</option>{items.map(i=><option key={i.id}>{i.name}</option>)}</select><button className="outline-btn" onClick={()=>{const select=document.querySelector(".exhausted-panel select") as HTMLSelectElement;const name=select?.value;const item=items.find(i=>i.name===name);if(item){void api.menu.updateAvailability(item.id, 0).then(()=>bump()).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Mise à jour impossible"));toast.success(`${name} signalé épuisé`)}}}>Signaler épuisé</button></Panel></>}</RequireRole>
-  else if (route === "/caisse") content = <RequireRole roles={["caissier"]}>{<>{heading("ENCAISSEMENT", "La caisse", "Consultez l’addition et enregistrez le paiement.", <span className="cash-total"><small>CAISSE DU JOUR</small><b>{money(payments.filter(p=>p.status==="valide").reduce((a,p)=>a+p.amount,0))}</b></span>)}<div className="cash-layout"><Panel><div className="panel-heading"><div><h3>Tables à encaisser</h3><p>Commandes servies en attente de paiement</p></div></div><div className="cash-table-list">{tables.map(t=>{const sum=orders.filter(o=>o.tableId===t.id&&o.status==="servie").reduce((s,o)=>s+o.lines.reduce((v,l)=>v+l.quantity*l.unitPrice,0),0);return <button key={t.id} className={`cash-table ${table===t.id?"selected":""}`} onClick={()=>setTable(t.id)}><div className="table-number">{String(t.number).padStart(2,"0")}</div><span><b>Table {t.number}</b><small>{sum?"Commande prête à payer":"Aucune addition"}</small></span><strong>{sum?money(sum):"—"}</strong><ChevronDown/></button>})}</div></Panel><Panel className="bill-panel"><div className="panel-heading"><div><span className="eyebrow">ADDITION</span><h3>Table {table}</h3></div><Receipt/></div>{cashBill && cashBill.items.length ? cashBill.items.map((item, index)=><div className="bill-order" key={`${item.itemId ?? item.id ?? index}`}><div className="bill-order-title"><b>{item.name || item.nom || `Article ${index + 1}`}</b><span className="badge-light">{item.quantity} × {money(item.unitPrice)}</span></div><div className="receipt-line"><span>{item.note || ""}</span><b>{money((item.total ?? (item.quantity * item.unitPrice)))}</b></div></div>) : orders.filter(o=>o.tableId===table&&o.status==="servie").map(o=><div key={o.id} className="bill-order"><div className="bill-order-title"><b>Commande #{o.id}</b><StatusBadge status={o.status}/></div><OrderLines order={o} items={items}/></div>)}{!cashBill && orders.filter(o=>o.tableId===table&&o.status==="servie").length===0&&<div className="empty-state"><Receipt/><b>Pas d’addition à encaisser</b><span>Choisissez une table avec une commande servie.</span></div>}<div className="bill-adjust"><label>Remise <select value={discount} onChange={e=>setDiscount(Math.min(10,Number(e.target.value)))}>{[0,5,10].map(n=><option key={n} value={n}>{n} %</option>)}</select></label><label>Taxe (Ar)<input type="number" value={tax} onChange={e=>setTax(Number(e.target.value))}/></label></div><div className="bill-total-row"><span>Sous-total</span><b>{money(cashBill ? cashBill.total : grand)}</b></div><div className="bill-total-row"><span>Remise ({discount} %)</span><b>− {money((cashBill ? cashBill.total : grand) * discount / 100)}</b></div><div className="bill-total-row"><span>Taxe</span><b>{money(tax)}</b></div><div className="grand-total"><span>Total à payer</span><b>{money((cashBill ? cashBill.total : grand) - ((cashBill ? cashBill.total : grand) * discount / 100) + tax)}</b></div><label>Mode de paiement<select value={method} onChange={e=>setMethod(e.target.value)}><option>Espèces</option><option>Mobile money</option><option>Carte</option></select></label><button className="primary-btn full touch-btn" onClick={()=>{const subtotal = cashBill ? cashBill.total : grand; if(!subtotal){toast.error("Aucune commande servie sur cette table");return}void api.bills.create({ tableId: table, mode: method === "Espèces" ? "especes" : method === "Mobile money" ? "mobile_money" : "carte", remise: subtotal * discount / 100, taxe: tax }).then((payment) => { bump(); toast.success("Paiement enregistré"); openReceipt(payment.id) }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Échec du paiement"))}} >Encaisser et éditer le reçu <span>→</span></button></Panel></div></>}</RequireRole>
+  else if (route === "/caisse") content = <RequireRole roles={["caissier"]}>{<>{heading("ENCAISSEMENT", "La caisse", "Consultez l’addition et enregistrez le paiement.", <span className="cash-total"><small>CAISSE DU JOUR</small><b>{money(payments.filter(p=>p.status==="valide").reduce((a,p)=>a+p.amount,0))}</b></span>)}<div className="cash-layout"><Panel><div className="panel-heading"><div><h3>Tables à encaisser</h3><p>Commandes servies en attente de paiement</p></div></div><div className="cash-table-list">{tables.map(t=>{const sum=orders.filter(o=>o.tableId===t.id&&o.status==="servie").reduce((s,o)=>s+o.lines.reduce((v,l)=>v+l.quantity*l.unitPrice,0),0);return <button key={t.id} className={`cash-table ${table===t.id?"selected":""}`} onClick={()=>setTable(t.id)}><div className="table-number">{String(t.number).padStart(2,"0")}</div><span><b>Table {t.number}</b><small>{sum?"Commande prête à payer":"Aucune addition"}</small></span><strong>{sum?money(sum):"—"}</strong><ChevronDown/></button>})}</div></Panel><Panel className="bill-panel"><div className="panel-heading"><div><span className="eyebrow">ADDITION</span><h3>Table {table}</h3></div><Receipt/></div>{cashBill && cashBill.items.length ? cashBill.items.map((item: BillLine, index: number)=><div className="bill-order" key={`${item.itemId ?? item.id ?? index}`}><div className="bill-order-title"><b>{item.name || item.nom || `Article ${index + 1}`}</b><span className="badge-light">{item.quantity} × {money(item.unitPrice)}</span></div><div className="receipt-line"><span>{item.note || ""}</span><b>{money((item.total ?? (item.quantity * item.unitPrice)))}</b></div></div>) : orders.filter(o=>o.tableId===table&&o.status==="servie").map(o=><div key={o.id} className="bill-order"><div className="bill-order-title"><b>Commande #{o.id}</b><StatusBadge status={o.status}/></div><OrderLines order={o} items={items}/></div>)}{!cashBill && orders.filter(o=>o.tableId===table&&o.status==="servie").length===0&&<div className="empty-state"><Receipt/><b>Pas d’addition à encaisser</b><span>Choisissez une table avec une commande servie.</span></div>}<div className="bill-adjust"><label>Remise <select value={discount} onChange={e=>setDiscount(Math.min(10,Number(e.target.value)))}>{[0,5,10].map(n=><option key={n} value={n}>{n} %</option>)}</select></label><label>Taxe (Ar)<input type="number" value={tax} onChange={e=>setTax(Number(e.target.value))}/></label></div><div className="bill-total-row"><span>Sous-total</span><b>{money(cashBill ? cashBill.total : grand)}</b></div><div className="bill-total-row"><span>Remise ({discount} %)</span><b>− {money((cashBill ? cashBill.total : grand) * discount / 100)}</b></div><div className="bill-total-row"><span>Taxe</span><b>{money(tax)}</b></div><div className="grand-total"><span>Total à payer</span><b>{money((cashBill ? cashBill.total : grand) - ((cashBill ? cashBill.total : grand) * discount / 100) + tax)}</b></div><label>Mode de paiement<select value={method} onChange={e=>setMethod(e.target.value)}><option>Espèces</option><option>Mobile money</option><option>Carte</option></select></label><button className="primary-btn full touch-btn" onClick={()=>{const subtotal = cashBill ? cashBill.total : grand; if(!subtotal){toast.error("Aucune commande servie sur cette table");return}void api.bills.create({ tableId: table, mode: method === "Espèces" ? "especes" : method === "Mobile money" ? "mobile_money" : "carte", remise: subtotal * discount / 100, taxe: tax }).then((payment) => { bump(); toast.success("Paiement enregistré"); openReceipt(payment.id) }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Échec du paiement"))}} >Encaisser et éditer le reçu <span>→</span></button></Panel></div></>}</RequireRole>
   else if (route === "/historique") content = <RequireRole roles={["admin","caissier"]}>{<>{heading("VOTRE ACTIVITÉ", "Historique", "Retrouvez toutes les commandes et tous les paiements.", <button className="outline-btn" onClick={()=>{
     const rows = tab === "Commandes" ? historyOrders.map(o => ["Commande #" + o.id, o.tableId, users.find(u=>u.id===o.waiterId)?.name || "Serveur", new Date(o.createdAt).toLocaleDateString("fr-FR"), statusInfo[o.status].label, money(o.lines.reduce((a,l)=>a+l.quantity*l.unitPrice,0))]) : historyPayments.map(p => [p.receipt, `#${p.orderId}`, new Date(p.date).toLocaleDateString("fr-FR"), p.method, money(p.amount), p.status]);
     exportCsv(tab === "Commandes" ? "historique-commandes.csv" : "historique-paiements.csv", [[tab === "Commandes" ? "Commande" : "Reçu", "Table", "Serveur", "Date", "Statut", "Montant"], ...rows]);
     toast.success("Export CSV prêt")
-  }}> <ArrowDownToLine/> Exporter</button>)}<Panel><div className="tab-row">{["Commandes","Paiements"].map(x=><button className={tab===x?"selected":""} key={x} onClick={()=>{setTab(x); setHistoryFilters((prev)=>({...prev, statut:""}))}}>{x}</button>)}</div><div className="filters"><input type="date" aria-label="Date de début" value={historyFilters.from} onChange={e=>setHistoryFilters((prev)=>({...prev, from: e.target.value}))}/><input type="date" aria-label="Date de fin" value={historyFilters.to} onChange={e=>setHistoryFilters((prev)=>({...prev, to: e.target.value}))}/><select aria-label="Filtrer par table" value={historyFilters.table} onChange={e=>setHistoryFilters((prev)=>({...prev, table: e.target.value}))}><option value="">Toutes les tables</option>{tables.map(t=><option key={t.id} value={String(t.id)}>Table {t.id}</option>)}</select><select aria-label="Filtrer par statut" value={historyFilters.statut} onChange={e=>setHistoryFilters((prev)=>({...prev, statut: e.target.value}))}><option value="">Tous les statuts</option>{tab === "Commandes" ? Object.entries(statusInfo).map(([code, s]) => <option key={code} value={code}>{s.label}</option>) : [["valide","Validé"],["annule","Annulé"]].map(([code, label]) => <option key={code} value={code}>{label}</option>)}</select></div><div className="table-wrap"><table><thead><tr>{tab==="Commandes"?<><th>COMMANDE</th><th>TABLE</th><th>SERVEUR</th><th>HEURE</th><th>STATUT</th><th>TOTAL</th><th/></>:<><th>REÇU</th><th>COMMANDE</th><th>DATE</th><th>MODE</th><th>MONTANT</th><th>STATUT</th></>}</tr></thead><tbody>{tab==="Commandes"?(historyOrders.length ? historyOrders.map(o=><tr key={o.id}><td className="bold">#{o.id}</td><td>Table {o.tableId}</td><td>{users.find(u=>u.id===o.waiterId)?.name || "Serveur"}</td><td>{new Date(o.createdAt).toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit"})}</td><td><StatusBadge status={o.status}/></td><td>{money(o.lines.reduce((a,l)=>a+l.quantity*l.unitPrice,0))}</td><td>{has("admin")&&o.status!=="annulee"&&o.status!=="payee"&&<button className="text-action" onClick={()=>{const reason=prompt("Motif obligatoire de l’annulation :");if(reason?.trim()){void api.orders.cancel(o.id, reason).then(()=>{bump(); toast.success("Commande annulée et journalisée")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Erreur d’annulation"))}}}>Annuler</button>}</td></tr>) : <tr><td colSpan={7}>Aucune commande trouvée.</td></tr>):(historyPayments.length ? historyPayments.map(p=><tr key={p.id}><td className="bold">{p.receipt}</td><td>#{p.orderId}</td><td>{new Date(p.date).toLocaleString("fr-FR")}</td><td>{p.method}</td><td>{money(p.amount)}</td><td><span className={`status ${p.status==="valide"?"status-green":"status-red"}`}><i/>{p.status}</span>{has("admin")&&p.status==="valide"&&<button className="text-action" onClick={()=>{const reason=prompt("Motif d’annulation du paiement :");if(reason?.trim()){void api.bills.cancel(p.id, reason).then(()=>{bump(); toast.success("Paiement marqué annulé")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Échec de l’annulation"))}}}>Annuler</button>}</td></tr>) : <tr><td colSpan={6}>Aucun paiement trouvé.</td></tr>)}</tbody></table></div></Panel></>}</RequireRole>
-  else if (route === "/recettes") { const valid = validPayments; const total = validPaymentsTotal; const chart = revenueChartData.length ? revenueChartData : [{day:"Aucune donnée", value:0}]; content=<RequireRole roles={["admin","caissier"]}>{<>{heading("SUIVI FINANCIER", "Recettes", "Les revenus sont calculés uniquement sur les paiements valides.", <select aria-label="Période" value={revenuePeriod} onChange={e=>setRevenuePeriod(e.target.value as "week" | "month" | "year")}><option value="week">Cette semaine</option><option value="month">Ce mois</option><option value="year">Cette année</option></select>)}<div className="metric-grid four"><Metric icon={CircleDollarSign} label="Aujourd’hui" value={money(todayRevenue)} hint="Paiements confirmés" tone="green"/><Metric icon={Activity} label="Ce mois" value={money(monthlyRevenue.reduce((sum, row) => sum + row.total, 0))} hint="Depuis le 1er du mois"/><Metric icon={Receipt} label="Paiements" value={`${valid.length}`} hint="Transactions valides" tone="blue"/><Metric icon={ShoppingBag} label="Ticket moyen" value={money(valid.length ? validPaymentsAverage : 0)} hint="Par encaissement" tone="purple"/></div><div className="dashboard-grid"><Panel className="chart-panel"><div className="panel-heading"><div><h3>Évolution des recettes</h3><p>Revenus journaliers · en Ariary</p></div></div><div className="chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={chart} margin={{top:10,right:10,left:0,bottom:0}}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eee9e2"/><XAxis dataKey="day" axisLine={false} tickLine={false}/><YAxis axisLine={false} tickLine={false} tickFormatter={v=>`${Math.round(v/1000)}k`} width={42}/><Tooltip formatter={(v)=>money(Number(v))}/><Bar dataKey="value" fill="#bd5d3d" radius={[6,6,0,0]} maxBarSize={42}/></BarChart></ResponsiveContainer></div></Panel><Panel><div className="panel-heading"><div><h3>Détail des paiements</h3><p>Par mode de règlement</p></div></div>{renderRevenueByMode.length ? renderRevenueByMode.map(m=><div className="payment-mode" key={m.mode}><span>{m.mode}</span><b>{money(m.total)}</b></div>) : <div className="empty-state"><Receipt/><b>Aucun paiement validé</b></div>}</Panel></div><Panel><div className="panel-heading"><div><h3>Paiements récents</h3><p>Historique validé de la période</p></div><button className="outline-btn" onClick={()=>{const csvRows = [ ["Reçu","Date","Mode","Montant","Statut"], ...valid.map(p => [p.receipt, new Date(p.date).toLocaleString("fr-FR"), p.method, p.amount, p.status]) ]; exportCsv("recettes.csv", csvRows); toast.success("Export CSV prêt"); }}><ArrowDownToLine/> Exporter CSV</button></div><div className="table-wrap"><table><thead><tr><th>REÇU</th><th>DATE</th><th>MODE</th><th>MONTANT</th><th>STATUT</th></tr></thead><tbody>{valid.map(p=><tr key={p.id}><td className="bold">{p.receipt}</td><td>{new Date(p.date).toLocaleString("fr-FR")}</td><td>{p.method}</td><td>{money(p.amount)}</td><td><StatusBadge status="payee"/></td></tr>)}</tbody></table></div></Panel></>}</RequireRole> }
+  }}> <ArrowDownToLine/> Exporter</button>)}<Panel><div className="tab-row">{(["Commandes","Paiements"] as HistoryTab[]).map(x=><button className={tab===x?"selected":""} key={x} onClick={()=>updateHistoryFilters({ tab: x, statut: "" })}>{x}</button>)}</div><HistoryFilterBar tab={tab} filters={historyFilters} tables={tables} onChange={updateHistoryFilters} onReset={resetHistoryFilters} />{tab === "Commandes" ? (
+          <HistoryOrdersTable
+            orders={historyOrders}
+            users={users}
+            canCancel={has("admin")}
+            onCancel={(order) => {
+              const reason = prompt("Motif obligatoire de l’annulation :")
+              if (!reason?.trim()) return
+              void api.orders.cancel(order.id, reason).then(() => {
+                bump()
+                toast.success("Commande annulée et journalisée")
+              }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Erreur d’annulation"))
+            }}
+          />
+        ) : (
+          <HistoryPaymentsTable
+            payments={historyPayments}
+            canCancel={has("admin")}
+            onCancel={(payment) => {
+              const reason = prompt("Motif d’annulation du paiement :")
+              if (!reason?.trim()) return
+              void api.bills.cancel(payment.id, reason).then(() => {
+                bump()
+                toast.success("Paiement marqué annulé")
+              }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Échec de l’annulation"))
+            }}
+          />
+        )}</Panel></>}</RequireRole>
+  else if (route === "/recettes") { const valid = validPayments; const total = validPaymentsTotal; const chart = revenueChartData.length ? revenueChartData : [{day:"Aucune donnée", value:0}]; content=<RequireRole roles={["admin","caissier"]}>{<>{heading("SUIVI FINANCIER", "Recettes", "Les revenus sont calculés uniquement sur les paiements valides.", <select aria-label="Période" value={revenuePeriod} onChange={e=>setRevenuePeriod(e.target.value as "week" | "month" | "year")}><option value="week">Cette semaine</option><option value="month">Ce mois</option><option value="year">Cette année</option></select>)}<div className="metric-grid four"><Metric icon={CircleDollarSign} label="Aujourd’hui" value={money(todayRevenue)} hint="Paiements confirmés" tone="green"/><Metric icon={Activity} label="Ce mois" value={money(monthlyRevenue.reduce((sum, row) => sum + row.total, 0))} hint="Depuis le 1er du mois"/><Metric icon={Receipt} label="Paiements" value={`${valid.length}`} hint="Transactions valides" tone="blue"/><Metric icon={ShoppingBag} label="Ticket moyen" value={money(valid.length ? validPaymentsAverage : 0)} hint="Par encaissement" tone="purple"/></div><div className="dashboard-grid"><Panel className="chart-panel"><div className="panel-heading"><div><h3>Évolution des recettes</h3><p>Revenus journaliers · en Ariary</p></div></div><div className="chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={chart} margin={{top:10,right:10,left:0,bottom:0}}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eee9e2"/><XAxis dataKey="day" axisLine={false} tickLine={false}/><YAxis axisLine={false} tickLine={false} tickFormatter={v=>`${Math.round(v/1000)}k`} width={42}/><Tooltip formatter={(v)=>money(Number(v))}/><Bar dataKey="value" fill="#bd5d3d" radius={[6,6,0,0]} maxBarSize={42}/></BarChart></ResponsiveContainer></div></Panel><Panel><div className="panel-heading"><div><h3>Détail des paiements</h3><p>Par mode de règlement</p></div></div>{renderRevenueByMode.length ? renderRevenueByMode.map(m=><div className="payment-mode" key={m.mode}><span>{m.mode}</span><b>{money(m.total)}</b></div>) : <div className="empty-state"><Receipt/><b>Aucun paiement validé</b></div>}</Panel></div><Panel><div className="panel-heading"><div><h3>Paiements récents</h3><p>Historique validé de la période</p></div><button className="outline-btn" onClick={()=>{const csvRows = [ ["Reçu","Date","Mode","Montant","Statut"], ...valid.map(p => [p.receipt, new Date(p.date).toLocaleString("fr-FR"), p.method, p.amount, p.status]) ]; exportCsv("recettes.csv", csvRows); toast.success("Export CSV prêt"); }}><ArrowDownToLine/> Exporter CSV</button></div><RevenuePaymentsTable payments={valid} /></Panel></>}</RequireRole> }
   else if (route === "/admin/carte") content=<RequireRole roles={["admin"]}>{<>{heading("CONFIGURATION", "Carte & plats du jour", "Gérez les catégories, les prix et les disponibilités.", <button className="primary-btn" onClick={() => { const name = prompt("Nom du nouvel article"); const price = Number(prompt("Prix en Ariary")); if (name && price) { void api.menu.create({ nom: name, categorie_id: category, prix: price, description: "", disponible: true, image: "item-placeholder.svg" }).then(() => { bump(); toast.success("Article ajouté") }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Ajout impossible")) } }}><Plus/> Nouvel article</button>)}<div className="admin-menu-layout"><Panel><div className="panel-heading"><div><h3>Catégories</h3><p>Organisation de votre carte</p></div><button className="icon-button" onClick={()=>{const name=prompt("Nom de la catégorie");if(name){void api.categories.create({ nom: name }).then(()=>{bump(); toast.success("Catégorie ajoutée")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Ajout impossible"))}}}><Plus/> Nouvelle catégorie</button></div>{categories.map(c=><button className={`category-manage ${category===c.id?"selected":""}`} key={c.id} onClick={()=>setCategory(c.id)}>{c.name}<ChevronDown/></button>)}</Panel><Panel><div className="panel-heading"><div><h3>Articles du menu</h3><p>{items.filter(i=>i.categoryId===category).length} articles · prix en Ariary</p></div></div>{items.filter(i=>i.categoryId===category).map(i=><div className="manage-item" key={i.id}><img data-item-id={i.id} src={i.image} alt="" /><div className="manage-name"><b>{i.name}{i.special&&<span className="special-tag inline">Plat du jour</span>}</b><small>{i.description||"Sans description"}</small></div><b>{money(i.price)}</b><div className="manage-actions" style={{ display: "flex", alignItems: "center", gap: 8 }}><button className="text-action" type="button" onClick={() => void handleRenameItem(i.id)} aria-label={`Renommer ${i.name}`}>Renommer</button><input ref={(element) => { photoInputRefs.current[i.id] = element; }} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={(event) => { const file = event.target.files?.[0] ?? null; void handlePhotoUpload(i.id, file); event.target.value = ""; }} /><button className="text-action" type="button" onClick={() => photoInputRefs.current[i.id]?.click()} aria-label={`Changer la photo de ${i.name}`}>{photoUploadingId === i.id ? "Téléchargement…" : "Photo"}</button>{i.image && !String(i.image).includes("item-placeholder.svg") && <button className="text-action danger" type="button" onClick={() => void handlePhotoDelete(i.id)}>Supprimer</button>}</div><button className={`availability ${i.available?"on":"off"}`} onClick={()=>{void api.menu.updateAvailability(i.id, !i.available ? 1 : 0).then(()=>{bump(); toast.success(i.available ? "Article disponible" : "Article épuisé")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Mise à jour impossible"))}}>{i.available?"Disponible":"Épuisé"}</button></div>)}</Panel></div></>}</RequireRole>
-  else if (route === "/admin/tables") content=<RequireRole roles={["admin"]}>{<>{heading("CONFIGURATION", "Tables", "Configurez votre plan de salle.", <button className="primary-btn" onClick={()=>{void api.tables.create({ numero: tables.length + 1, capacite: 4, etat: "libre" }).then(()=>{bump(); toast.success("Table ajoutée")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Ajout impossible"))}}><Plus/> Ajouter une table</button>)}<Panel><div className="table-wrap"><table><thead><tr><th>TABLE</th><th>CAPACITÉ</th><th>ÉTAT</th><th>ACTIONS</th></tr></thead><tbody>{tables.map(t=><tr key={t.id}><td className="bold">Table {t.number}</td><td>{t.seats} couverts</td><td><span className={`status ${orders.some(o=>o.tableId===t.id&&!['payee','annulee'].includes(o.status))?"status-amber":"status-green"}`}><i/>{orders.some(o=>o.tableId===t.id&&!['payee','annulee'].includes(o.status))?"Occupée":"Libre"}</span></td><td><button className="text-action" onClick={()=>{const n=Number(prompt("Nombre de places",String(t.seats)));if(n){void api.tables.update(t.id,{ capacite: n }).then(()=>{bump()}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Mise à jour impossible"))}}}>Modifier</button><button className="text-action danger" onClick={()=>{if(confirm("Supprimer cette table ?")){void api.tables.remove(t.id).then(()=>{bump()}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Suppression impossible"))}}}>Supprimer</button></td></tr>)}</tbody></table></div></Panel></>}</RequireRole>
-  else if (route === "/admin/personnel") content=<RequireRole roles={["admin"]}>{<>{heading("ÉQUIPE", "Personnel", "Validez les accès et gérez les rôles de votre équipe.", <button className="primary-btn" onClick={()=>toast("Les nouvelles inscriptions apparaîtront ici.")}><Plus/> Ajouter un compte</button>)}<div className="pending-banner"><div className="pending-icon"><Clock3/></div><div><b>{users.filter(u=>u.status==="en_attente").length} demande en attente</b><small>Attribuez un rôle pour activer ce compte.</small></div></div><Panel><div className="table-wrap"><table><thead><tr><th>MEMBRE</th><th>IDENTIFIANT</th><th>RÔLE</th><th>STATUT</th><th>ACTIONS</th></tr></thead><tbody>{users.map(u=><tr key={u.id}><td className="bold"><div className="member-cell"><span className="avatar">{u.name.slice(0,1)}</span><span className="member-info"><b>{u.name}</b><span className={`presence ${u.online?"on":"off"}`}><i/>{u.online?"En ligne":"Hors ligne"}</span></span></div></td><td>{u.login}</td><td>{u.role?roleName[u.role]:(u.roleDemande?`${roleName[u.roleDemande]} (demandé)`:"À attribuer")}</td><td><span className={`status ${u.status==="actif"?"status-green":u.status==="en_attente"?"status-amber":"status-slate"}`}><i/>{u.status==="actif"?"Actif":u.status==="en_attente"?"En attente":"Inactif"}</span></td><td>{u.status==="en_attente"?<> <select aria-label={`Rôle ${u.name}`} id={`role-${u.id}`} defaultValue={u.roleDemande ?? "serveur"}>{roles.filter(r=>r.id!=="admin").map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select> <button className="text-action" onClick={()=>{const val=(document.getElementById(`role-${u.id}`) as HTMLSelectElement).value as Role;void api.users.validate(u.id, val).then(()=>{bump(); toast.success("Compte validé")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Validation impossible"))}}>Valider</button> </>:<> <button className="text-action" onClick={()=>{void api.users.update(u.id, { status: u.status==="actif"?"inactif":"actif" }).then(()=>{bump(); toast.success("Statut mis à jour")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Mise à jour impossible"))}}>{u.status==="actif"?"Désactiver":"Activer"}</button> <button className="text-action" onClick={()=>toast("Un lien de réinitialisation sera envoyé.")}>Réinit. mot de passe</button> <button className="text-action danger" onClick={()=>{if(confirm("Supprimer ce compte ?")){void api.users.remove(u.id).then(()=>{bump()}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Suppression impossible"))}}}>Supprimer</button> </>}</td></tr>)}</tbody></table></div></Panel></>}</RequireRole>
-  else if (route === "/admin/journal") content=<RequireRole roles={["admin"]}>{<>{heading("TRAÇABILITÉ", "Journal d’audit", "Les actions sensibles sont conservées et consultables ici.")}<Panel><div className="panel-heading"><div><h3>Dernières activités</h3><p>300 dernières actions · non modifiables</p></div><span className="status status-slate"><i/>{audit.length} entrées</span></div><div className="table-wrap"><table><thead><tr><th>DATE & HEURE</th><th>UTILISATEUR</th><th>ACTION</th><th>DÉTAIL</th></tr></thead><tbody>{audit.slice(0,300).map(a=><tr key={a.id}><td className="audit-date-cell">{new Date(a.date).toLocaleString("fr-FR")}</td><td className="bold">{a.user}</td><td className="audit-action-cell">{a.action}</td><td className="audit-detail-cell">{a.detail}</td></tr>)}</tbody></table></div></Panel></>}</RequireRole>
+  else if (route === "/admin/tables") content=<RequireRole roles={["admin"]}>{<>{heading("CONFIGURATION", "Tables", "Configurez votre plan de salle.", <button className="primary-btn" onClick={()=>{void api.tables.create({ numero: tables.length + 1, capacite: 4, etat: "libre" }).then(()=>{bump(); toast.success("Table ajoutée")}).catch((error: unknown)=>toast.error(error instanceof Error ? error.message : "Ajout impossible"))}}><Plus/> Ajouter une table</button>)}<Panel><AdminTablesTable
+          tables={tables}
+          orders={orders}
+          onEdit={(entry) => {
+            const seats = Number(prompt("Nombre de places", String(entry.seats)))
+            if (!seats) return
+            void api.tables.update(entry.id, { capacite: seats }).then(() => {
+              bump()
+              toast.success("Table mise à jour")
+            }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Mise à jour impossible"))
+          }}
+          onRemove={(entry) => {
+            if (!confirm("Supprimer cette table ?")) return
+            void api.tables.remove(entry.id).then(() => {
+              bump()
+              toast.success("Table supprimée")
+            }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Suppression impossible"))
+          }}
+        /></Panel></>}</RequireRole>
+  else if (route === "/admin/personnel") content=<RequireRole roles={["admin"]}>{<>{heading("ÉQUIPE", "Personnel", "Validez les accès et gérez les rôles de votre équipe.", <button className="primary-btn" onClick={()=>toast("Les nouvelles inscriptions apparaîtront ici.")}><Plus/> Ajouter un compte</button>)}<div className="pending-banner"><div className="pending-icon"><Clock3/></div><div><b>{users.filter(u=>u.status==="en_attente").length} demande en attente</b><small>Attribuez un rôle pour activer ce compte.</small></div></div><Panel><StaffTable
+          users={users}
+          canManage={has("admin")}
+          onValidate={(entry, role) => {
+            void api.users.validate(entry.id, role).then(() => {
+              bump()
+              toast.success("Compte validé")
+            }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Validation impossible"))
+          }}
+          onToggleStatus={(entry) => {
+            void api.users.update(entry.id, { status: entry.status === "actif" ? "inactif" : "actif" }).then(() => {
+              bump()
+              toast.success("Statut mis à jour")
+            }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Mise à jour impossible"))
+          }}
+          onResetPassword={(entry) => setResetPasswordTarget(entry)}
+          onRemove={(entry) => {
+            if (!confirm("Supprimer ce compte ?")) return
+            void api.users.remove(entry.id).then(() => {
+              bump()
+              toast.success("Compte supprimé")
+            }).catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Suppression impossible"))
+          }}
+        /></Panel><ResetPasswordDialog open={!!resetPasswordTarget} userName={resetPasswordTarget?.name || ""} onCancel={()=>setResetPasswordTarget(null)} onConfirm={async (password)=>{ if(!resetPasswordTarget) return; try { await api.users.resetPassword(resetPasswordTarget.id, password); bump(); toast.success("Mot de passe réinitialisé"); setResetPasswordTarget(null) } catch { /* le message d’erreur est déjà affiché par l’API */ } }} /></>}</RequireRole>
+  else if (route === "/admin/journal") content=<RequireRole roles={["admin"]}>{<>{heading("TRAÇABILITÉ", "Journal d’audit", "Les actions sensibles sont conservées et consultables ici.")}<Panel><div className="panel-heading"><div><h3>Dernières activités</h3><p>300 dernières actions · non modifiables</p></div><span className="status status-slate"><i/>{audit.length} entrées</span></div><AuditTable entries={audit} /></Panel></>}</RequireRole>
   else if (route.startsWith("/recu/")) {
     const paymentId = Number(route.split("/recu/")[1])
     const payment = [...payments, ...historyPayments].find((entry) => entry.id === paymentId) ?? null

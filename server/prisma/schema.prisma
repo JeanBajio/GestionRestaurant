@@ -1,0 +1,228 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+model audit_log {
+  id      BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
+  user_id BigInt?  @db.UnsignedBigInt
+  action  String   @db.VarChar(100)
+  cible   String   @db.VarChar(150)
+  detail  String?  @db.LongText
+  cree_le DateTime @default(now()) @db.Timestamp(0)
+  users   users?   @relation(fields: [user_id], references: [id], map: "fk_audit_log_user")
+
+  @@index([cree_le], map: "idx_audit_log_cree_le")
+  @@index([user_id], map: "idx_audit_log_user_id")
+}
+
+model categories {
+  id    BigInt  @id @default(autoincrement()) @db.UnsignedBigInt
+  nom   String  @unique(map: "uk_categories_nom") @db.VarChar(100)
+  ordre Int     @default(0)
+  items items[]
+}
+
+model items {
+  id            BigInt          @id @default(autoincrement()) @db.UnsignedBigInt
+  categorie_id  BigInt          @db.UnsignedBigInt
+  nom           String          @db.VarChar(150)
+  prix          Decimal         @db.Decimal(10, 2)
+  disponible    Boolean         @default(true)
+  image         String?         @db.VarChar(255)
+  description   String?         @db.Text
+  categories    categories      @relation(fields: [categorie_id], references: [id], onDelete: NoAction, map: "fk_items_categorie")
+  order_items   order_items[]
+  plats_du_jour plats_du_jour[]
+
+  @@index([categorie_id], map: "idx_items_categorie_id")
+}
+
+model order_items {
+  id            BigInt  @id @default(autoincrement()) @db.UnsignedBigInt
+  order_id      BigInt  @db.UnsignedBigInt
+  item_id       BigInt  @db.UnsignedBigInt
+  quantite      Int     @default(1) @db.UnsignedInt
+  prix_unitaire Decimal @db.Decimal(10, 2)
+  remarque      String? @db.VarChar(255)
+  items         items   @relation(fields: [item_id], references: [id], onDelete: NoAction, map: "fk_order_items_item")
+  orders        orders  @relation(fields: [order_id], references: [id], onDelete: Cascade, map: "fk_order_items_order")
+
+  @@index([item_id], map: "idx_order_items_item_id")
+  @@index([order_id], map: "idx_order_items_order_id")
+}
+
+model orders {
+  id                BigInt            @id @default(autoincrement()) @db.UnsignedBigInt
+  table_id          BigInt            @db.UnsignedBigInt
+  serveur_id        BigInt?           @db.UnsignedBigInt
+  statut            orders_statut     @default(envoyee)
+  remarque          String?           @db.Text
+  motif_annulation  String?           @db.VarChar(255)
+  cree_le           DateTime          @default(now()) @db.Timestamp(0)
+  recu_le           DateTime?         @db.DateTime(0)
+  pret_le           DateTime?         @db.DateTime(0)
+  servi_le          DateTime?         @db.DateTime(0)
+  order_items       order_items[]
+  users             users?            @relation(fields: [serveur_id], references: [id], map: "fk_orders_serveur")
+  restaurant_tables restaurant_tables @relation(fields: [table_id], references: [id], onDelete: NoAction, map: "fk_orders_table")
+  payment_orders    payment_orders[]
+
+  @@index([serveur_id], map: "idx_orders_serveur_id")
+  @@index([statut, table_id, cree_le], map: "idx_orders_statut_table_date")
+  @@index([table_id], map: "idx_orders_table_id")
+}
+
+model payment_orders {
+  payment_id BigInt   @db.UnsignedBigInt
+  order_id   BigInt   @db.UnsignedBigInt
+  orders     orders   @relation(fields: [order_id], references: [id], onDelete: Cascade, map: "fk_payment_orders_order")
+  payments   payments @relation(fields: [payment_id], references: [id], onDelete: Cascade, map: "fk_payment_orders_payment")
+
+  @@id([payment_id, order_id])
+  @@index([order_id], map: "idx_payment_orders_order_id")
+}
+
+model payments {
+  id                 BigInt            @id @default(autoincrement()) @db.UnsignedBigInt
+  table_id           BigInt            @db.UnsignedBigInt
+  caissier_id        BigInt?           @db.UnsignedBigInt
+  montant_sous_total Decimal           @default(0.00) @db.Decimal(10, 2)
+  remise             Decimal           @default(0.00) @db.Decimal(10, 2)
+  taxe               Decimal           @default(0.00) @db.Decimal(10, 2)
+  montant_total      Decimal           @default(0.00) @db.Decimal(10, 2)
+  mode               payments_mode
+  statut             payments_statut   @default(valide)
+  numero_recu        String            @unique(map: "uk_payments_numero_recu") @db.VarChar(50)
+  paye_le            DateTime?         @db.DateTime(0)
+  payment_orders     payment_orders[]
+  users              users?            @relation(fields: [caissier_id], references: [id], map: "fk_payments_caissier")
+  restaurant_tables  restaurant_tables @relation(fields: [table_id], references: [id], onDelete: NoAction, map: "fk_payments_table")
+
+  @@index([caissier_id], map: "idx_payments_caissier_id")
+  @@index([paye_le], map: "idx_payments_paye_le")
+  @@index([table_id], map: "idx_payments_table_id")
+}
+
+model plats_du_jour {
+  id         BigInt   @id @default(autoincrement()) @db.UnsignedBigInt
+  article_id BigInt   @db.UnsignedBigInt
+  date_jour  DateTime @db.Date
+  ordre      Int      @default(0) @db.UnsignedTinyInt
+  items      items    @relation(fields: [article_id], references: [id], onDelete: NoAction, map: "fk_plats_du_jour_article")
+
+  @@unique([article_id, date_jour], map: "uk_plats_du_jour_article_date")
+  @@index([date_jour], map: "idx_plats_du_jour_date")
+}
+
+model restaurant_tables {
+  id       BigInt                 @id @default(autoincrement()) @db.UnsignedBigInt
+  numero   Int                    @unique(map: "uk_restaurant_tables_numero")
+  capacite Int                    @db.UnsignedTinyInt
+  etat     restaurant_tables_etat @default(libre)
+  orders   orders[]
+  payments payments[]
+}
+
+model users {
+  id                BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
+  nom               String              @db.VarChar(150)
+  login             String              @unique(map: "uk_users_login") @db.VarChar(100)
+  email             String?             @unique(map: "uk_users_email") @db.VarChar(190)
+  google_id         String?             @unique(map: "uk_users_google_id") @db.VarChar(255)
+  avatar_url        String?             @db.VarChar(500)
+  mot_de_passe_hash String?             @db.VarChar(255)
+  role              users_role?
+  role_demande      users_role_demande?
+  statut_compte     users_statut_compte @default(en_attente)
+  tentatives_echec  Int                 @default(0) @db.UnsignedTinyInt
+  bloque_jusqua     DateTime?           @db.DateTime(0)
+  cree_le           DateTime            @default(now()) @db.Timestamp(0)
+  audit_log         audit_log[]
+  orders            orders[]
+  payments          payments[]
+}
+
+/// The underlying table does not contain a valid unique identifier and can therefore currently not be handled by Prisma Client.
+model users_backup_google_auth {
+  id                BigInt                                 @default(0) @db.UnsignedBigInt
+  nom               String                                 @db.VarChar(150)
+  login             String                                 @db.VarChar(100)
+  mot_de_passe_hash String                                 @db.VarChar(255)
+  role              users_backup_google_auth_role?
+  role_demande      users_backup_google_auth_role_demande?
+  statut_compte     users_backup_google_auth_statut_compte @default(en_attente)
+  tentatives_echec  Int                                    @default(0) @db.UnsignedTinyInt
+  bloque_jusqua     DateTime?                              @db.DateTime(0)
+  cree_le           DateTime                               @default(now()) @db.Timestamp(0)
+
+  @@ignore
+}
+
+enum orders_statut {
+  envoyee
+  recue
+  en_preparation
+  pret
+  servie
+  payee
+  annulee
+}
+
+enum restaurant_tables_etat {
+  libre
+  occupee
+}
+
+enum users_backup_google_auth_role {
+  admin
+  serveur
+  cuisinier
+  caissier
+}
+
+enum users_backup_google_auth_role_demande {
+  serveur
+  cuisinier
+  caissier
+}
+
+enum users_backup_google_auth_statut_compte {
+  en_attente
+  actif
+  inactif
+}
+
+enum users_role {
+  admin
+  serveur
+  cuisinier
+  caissier
+}
+
+enum payments_mode {
+  especes
+  mobile_money
+  carte
+}
+
+enum users_role_demande {
+  serveur
+  cuisinier
+  caissier
+}
+
+enum payments_statut {
+  valide
+  annule
+}
+
+enum users_statut_compte {
+  en_attente
+  actif
+  inactif
+}

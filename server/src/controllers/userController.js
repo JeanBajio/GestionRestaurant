@@ -22,6 +22,15 @@ const userController = {
     res.json(updated);
   }),
 
+  resetPassword: asyncHandler(async (req, res) => {
+    const result = await userService.resetPassword(
+      req.params.id,
+      req.body.nouveau_mot_de_passe ?? req.body.password,
+      req.user.id
+    );
+    res.json(result);
+  }),
+
   remove: asyncHandler(async (req, res) => {
     const result = await userService.remove(req.params.id, req.user.id);
     res.json(result);

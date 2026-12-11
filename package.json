@@ -7,6 +7,13 @@
     "dev": "npm --prefix server run dev",
     "dev:server": "npm --prefix server run dev",
     "dev:client": "npm --prefix client run dev",
-    "start": "npm --prefix server run start"
+    "start": "npm --prefix server run start",
+    "prisma": "npm --prefix server run prisma --",
+    "prisma:pull": "npm --prefix server run prisma:pull",
+    "prisma:generate": "npm --prefix server run prisma:generate",
+    "prisma:push": "npm --prefix server run prisma:push",
+    "prisma:studio": "npm --prefix server run prisma:studio",
+    "prisma:validate": "npm --prefix server run prisma:validate",
+    "prisma:sync": "npm --prefix server run prisma:sync"
   }
 }

@@ -5,42 +5,112 @@ const auditService = require('./auditService');
 const AppError = require('../utils/AppError');
 const env = require('../config/env');
 const sockets = require('../sockets');
+const googleAuthService = require('./googleAuthService');
 
 const allowedRequestedRoles = ['serveur', 'cuisinier', 'caissier'];
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Construit un identifiant lisible et unique à partir de l'adresse e-mail Google.
+const buildLoginFromEmail = async (email) => {
+  const base = String(email.split('@')[0] || 'utilisateur')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9._-]/g, '')
+    .replace(/^[._-]+|[._-]+$/g, '') || 'utilisateur';
+
+  let candidate = base;
+  let suffix = 1;
+  while (await User.findByLogin(candidate)) {
+    suffix += 1;
+    candidate = `${base}${suffix}`;
+  }
+  return candidate;
+};
+
+// Ouvre une session identique quel que soit le mode de connexion (mot de passe ou Google).
+const createSession = async (user, provider = 'password') => {
+  await User.update(user.id, {
+    tentatives_echec: 0,
+    bloque_jusqua: null,
+  });
+
+  const token = jwt.sign(
+    {
+      id: user.id,
+      login: user.login,
+      role: user.role,
+    },
+    env.jwtSecret,
+    { expiresIn: env.jwtExpiresIn }
+  );
+
+  await auditService.log(user.id, 'login', 'users', {
+    login: user.login,
+    success: true,
+    provider,
+  });
+
+  return {
+    token,
+    user: {
+      id: user.id,
+      nom: user.nom,
+      login: user.login,
+      role: user.role,
+      statut_compte: user.statut_compte,
+      email: user.email || null,
+    },
+  };
+};
 
 const authService = {
-  register: async ({ nom, login, mot_de_passe, role_demande }) => {
-    if (!nom || !login || !mot_de_passe || !role_demande) {
-      throw new AppError('Nom, login, mot de passe et poste sont requis', 400);
-    }
-
-    if (String(login).trim().length < 1) {
-      throw new AppError('Le login est requis', 400);
+  register: async ({ nom, email, login, mot_de_passe, role_demande }) => {
+    if (!nom || !email || !mot_de_passe || !role_demande) {
+      throw new AppError('Nom, adresse e-mail, mot de passe et poste sont requis', 400);
     }
 
     if (!allowedRequestedRoles.includes(role_demande)) {
       throw new AppError('Le poste demandé est invalide', 400);
     }
 
-    const cleanNom = nom.trim();
-    const cleanLogin = login.trim();
-    if (!cleanNom || !cleanLogin) {
-      throw new AppError('Nom et login sont requis', 400);
+    const cleanNom = String(nom).trim();
+    const cleanEmail = String(email).trim().toLowerCase();
+    if (!cleanNom) {
+      throw new AppError('Le nom est requis', 400);
     }
 
-    if (mot_de_passe.length < 8) {
+    if (!emailPattern.test(cleanEmail)) {
+      throw new AppError('Adresse e-mail invalide', 400);
+    }
+
+    if (String(mot_de_passe).length < 8) {
       throw new AppError('Le mot de passe doit contenir au moins 8 caractères', 400);
     }
 
-    const existingUser = await User.findByLogin(cleanLogin);
-    if (existingUser) {
-      throw new AppError('Ce login est déjà utilisé', 409);
+    const existingEmail = await User.findByEmail(cleanEmail);
+    if (existingEmail) {
+      throw new AppError('Cette adresse e-mail est déjà utilisée', 409);
+    }
+
+    // L'identifiant interne est généré depuis l'e-mail (comme pour Google)
+    // sauf si un login explicite est encore fourni par un ancien client.
+    let cleanLogin;
+    if (login && String(login).trim()) {
+      cleanLogin = String(login).trim();
+      const existingLogin = await User.findByLogin(cleanLogin);
+      if (existingLogin) {
+        throw new AppError('Ce login est déjà utilisé', 409);
+      }
+    } else {
+      cleanLogin = await buildLoginFromEmail(cleanEmail);
     }
 
     const passwordHash = await bcrypt.hash(mot_de_passe, 10);
     const user = await User.create({
       nom: cleanNom,
       login: cleanLogin,
+      email: cleanEmail,
       mot_de_passe_hash: passwordHash,
       role_demande: role_demande,
     });
@@ -48,6 +118,7 @@ const authService = {
     await auditService.log(null, 'register', 'users', {
       userId: user.id,
       login: user.login,
+      email: user.email,
       role_demande: user.role_demande,
       statut_compte: user.statut_compte,
     });
@@ -55,6 +126,7 @@ const authService = {
     sockets.emitUserRegistered({
       userId: user.id,
       login: user.login,
+      email: user.email,
       nom: user.nom,
       role_demande: user.role_demande,
     });
@@ -82,6 +154,7 @@ const authService = {
       login: user.login,
       role: user.role,
       statut_compte: user.statut_compte,
+      email: user.email || null,
     };
   },
 
@@ -100,6 +173,10 @@ const authService = {
     const user = await User.findById(userId);
     if (!user) {
       throw new AppError('Utilisateur introuvable', 404);
+    }
+
+    if (!user.mot_de_passe_hash) {
+      throw new AppError('Ce compte utilise la connexion Google et ne possède pas encore de mot de passe', 400);
     }
 
     const valid = await bcrypt.compare(previousPassword, user.mot_de_passe_hash);
@@ -122,18 +199,25 @@ const authService = {
     return { message: 'Mot de passe mis à jour avec succès' };
   },
 
-  login: async ({ login, mot_de_passe }) => {
-    if (!login || !mot_de_passe) {
-      throw new AppError('Login et mot de passe requis', 400);
+  login: async ({ email, login, mot_de_passe }) => {
+    const identifier = String(email ?? login ?? '').trim();
+
+    if (!identifier || !mot_de_passe) {
+      throw new AppError('Adresse e-mail et mot de passe requis', 400);
     }
 
-    const user = await User.findByLogin(login.trim());
+    // La connexion se fait par e-mail. L'identifiant reste accepté pour
+    // les anciens comptes qui n'auraient pas encore d'adresse e-mail.
+    const user = identifier.includes('@')
+      ? await User.findByEmail(identifier.toLowerCase())
+      : await User.findByLogin(identifier);
     if (!user) {
       throw new AppError('Identifiants invalides', 401);
     }
 
     const now = new Date();
-    if (user.bloque_jusqua && new Date(user.bloque_jusqua) > now) {
+    const blockedUntil = user.bloque_jusqua ? new Date(user.bloque_jusqua) : null;
+    if (blockedUntil && blockedUntil > now) {
       throw new AppError('Compte temporairement bloqué pendant 15 minutes', 423);
     }
 
@@ -149,21 +233,33 @@ const authService = {
       throw new AppError('Compte non actif', 403);
     }
 
+    // Le blocage est terminé : on repart de zéro. Sans cette remise à zéro,
+    // un seul nouvel échec rebloquerait immédiatement le compte pour 15 minutes.
+    let failedAttemptsBase = Number(user.tentatives_echec || 0);
+    if (blockedUntil && blockedUntil <= now) {
+      failedAttemptsBase = 0;
+      await User.update(user.id, { tentatives_echec: 0, bloque_jusqua: null });
+    }
+
+    if (!user.mot_de_passe_hash) {
+      throw new AppError('Ce compte a été créé avec Google. Utilisez « Continuer avec Google ».', 401);
+    }
+
     const valid = await bcrypt.compare(mot_de_passe, user.mot_de_passe_hash);
     if (!valid) {
-      const failedAttempts = Number(user.tentatives_echec || 0) + 1;
-      const blockedUntil = failedAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
+      const failedAttempts = failedAttemptsBase + 1;
+      const nextBlockUntil = failedAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
 
       await User.update(user.id, {
         tentatives_echec: failedAttempts,
-        bloque_jusqua: blockedUntil,
+        bloque_jusqua: nextBlockUntil,
       });
 
       if (failedAttempts >= 5) {
         await auditService.log(user.id, 'login_failed_block', 'users', {
           login: user.login,
           tentatives_echec: failedAttempts,
-          bloque_jusqua: blockedUntil,
+          bloque_jusqua: nextBlockUntil,
         });
         throw new AppError('Compte bloqué pendant 15 minutes après 5 échecs', 423);
       }
@@ -175,35 +271,98 @@ const authService = {
       throw new AppError('Identifiants invalides', 401);
     }
 
-    await User.update(user.id, {
-      tentatives_echec: 0,
-      bloque_jusqua: null,
-    });
+    return createSession(user, 'password');
+  },
 
-    const token = jwt.sign(
-      {
-        id: user.id,
-        login: user.login,
-        role: user.role,
-      },
-      env.jwtSecret,
-      { expiresIn: env.jwtExpiresIn }
-    );
+  googleLogin: async ({ credential }) => {
+    const profile = await googleAuthService.verifyCredential(credential);
 
-    await auditService.log(user.id, 'login', 'users', {
+    let user = await User.findByGoogleId(profile.googleId);
+
+    // Compte existant avec la même adresse e-mail : on associe Google une seule fois.
+    if (!user) {
+      const byEmail = await User.findByEmail(profile.email);
+      if (byEmail) {
+        if (byEmail.google_id && byEmail.google_id !== profile.googleId) {
+          throw new AppError('Cette adresse e-mail est déjà associée à un autre compte Google', 409);
+        }
+        user = await User.update(byEmail.id, {
+          google_id: profile.googleId,
+          email: profile.email,
+          avatar_url: profile.avatarUrl || byEmail.avatar_url || null,
+        });
+      }
+    }
+
+    if (!user) {
+      throw new AppError("Aucun compte n'est associé à cette adresse Google. Créez d'abord un compte.", 404);
+    }
+
+    if (user.statut_compte === 'en_attente') {
+      throw new AppError("Votre compte est en attente de validation par l'administrateur", 403);
+    }
+
+    if (user.statut_compte === 'inactif') {
+      throw new AppError('Compte désactivé', 403);
+    }
+
+    if (user.statut_compte !== 'actif') {
+      throw new AppError('Compte non actif', 403);
+    }
+
+    await auditService.log(user.id, 'login_google', 'users', {
       login: user.login,
       success: true,
     });
 
-    const safeUser = {
-      id: user.id,
-      nom: user.nom,
-      login: user.login,
-      role: user.role,
-      statut_compte: user.statut_compte,
-    };
+    return createSession(user, 'google');
+  },
 
-    return { token, user: safeUser };
+  googleRegister: async ({ credential, role_demande }) => {
+    if (!allowedRequestedRoles.includes(role_demande)) {
+      throw new AppError('Le poste demandé est invalide', 400);
+    }
+
+    const profile = await googleAuthService.verifyCredential(credential);
+
+    const existingGoogle = await User.findByGoogleId(profile.googleId);
+    const existingEmail = await User.findByEmail(profile.email);
+    if (existingGoogle || existingEmail) {
+      const pending = (existingGoogle || existingEmail).statut_compte === 'en_attente';
+      throw new AppError(
+        pending
+          ? 'Un compte existe déjà avec cette adresse Google et attend la validation de l’administrateur'
+          : 'Un compte existe déjà avec cette adresse Google. Connectez-vous.',
+        409
+      );
+    }
+
+    const login = await buildLoginFromEmail(profile.email);
+    const user = await User.createGoogle({
+      nom: profile.nom,
+      login,
+      email: profile.email,
+      googleId: profile.googleId,
+      avatarUrl: profile.avatarUrl,
+      roleDemande: role_demande,
+    });
+
+    await auditService.log(null, 'register_google', 'users', {
+      userId: user.id,
+      login: user.login,
+      email: user.email,
+      role_demande: user.role_demande,
+      statut_compte: user.statut_compte,
+    });
+
+    sockets.emitUserRegistered({
+      userId: user.id,
+      login: user.login,
+      nom: user.nom,
+      role_demande: user.role_demande,
+    });
+
+    return user;
   },
 };
 

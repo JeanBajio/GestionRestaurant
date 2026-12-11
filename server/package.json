@@ -6,14 +6,24 @@
     "dev": "nodemon server.js",
     "start": "node server.js",
     "seed:images": "node scripts/download-seed-images.js",
+    "prisma": "node scripts/prisma-command.js",
+    "prisma:pull": "node scripts/prisma-command.js pull",
+    "prisma:generate": "node scripts/prisma-command.js generate",
+    "prisma:push": "node scripts/prisma-command.js push",
+    "prisma:studio": "node scripts/prisma-command.js studio",
+    "prisma:validate": "node scripts/prisma-command.js validate",
+    "prisma:sync": "node scripts/prisma-command.js sync",
     "test": "jest --runInBand"
   },
   "dependencies": {
+    "@prisma/adapter-mariadb": "^7.10.1",
+    "@prisma/client": "^7.10.1",
     "bcrypt": "^5.1.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "express-validator": "^7.0.0",
+    "google-auth-library": "^11.4.0",
     "jsonwebtoken": "^9.0.2",
     "multer": "^1.4.5-lts.1",
     "mysql2": "^3.1.0",
@@ -24,6 +34,7 @@
   "devDependencies": {
     "jest": "^30.5.2",
     "nodemon": "^3.1.10",
+    "prisma": "^7.10.1",
     "supertest": "^7.0.0"
   }
 }

@@ -3,7 +3,7 @@ export type RequestedRole = "serveur" | "cuisinier" | "caissier"
 export type OrderStatus = "envoyee" | "recue" | "en_preparation" | "pret" | "servie" | "payee" | "annulee"
 export type AccountStatus = "en_attente" | "actif" | "inactif"
 
-export type User = { id: number; name: string; login: string; role: Role; status: AccountStatus; roleDemande?: RequestedRole | null; online?: boolean }
+export type User = { id: number; name: string; login: string; email?: string | null; role: Role; status: AccountStatus; roleDemande?: RequestedRole | null; online?: boolean }
 export type Category = { id: number; name: string }
 export type Item = { id: number; name: string; price: number; categoryId: number; description: string; available: boolean; image: string; special?: boolean }
 export type Line = { itemId: number; quantity: number; note: string; unitPrice: number }
@@ -107,14 +107,61 @@ export const authStorage = {
   },
 }
 
-const redirectToLogin = () => {
-  if (typeof window === "undefined") return
-  authStorage.clear()
-  window.location.assign("/connexion")
+/** Erreur HTTP typée : permet de distinguer 401/403 des erreurs métier. */
+export class ApiError extends Error {
+  status: number
+  code?: string
+
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = "ApiError"
+    this.status = status
+    this.code = code
+  }
 }
 
-async function request<T>(path: string, init: RequestInit = {}, options: { requireAuth?: boolean; logoutOn401?: boolean } = {}): Promise<T> {
-  const { requireAuth = true, logoutOn401 = true } = options
+type UnauthorizedPayload = { status: number; message: string; path: string }
+type UnauthorizedListener = (payload: UnauthorizedPayload) => void
+
+const unauthorizedListeners = new Set<UnauthorizedListener>()
+
+/**
+ * Bus d'événements d'authentification.
+ *
+ * L'AuthProvider s'abonne pour nettoyer la session, le cache React Query et
+ * rediriger en douceur, sans rechargement complet de la page. Si aucun
+ * abonné n'est présent (par exemple avant le montage du provider), on retombe
+ * sur une redirection dure.
+ */
+export const authEvents = {
+  onUnauthorized(listener: UnauthorizedListener) {
+    unauthorizedListeners.add(listener)
+    return () => {
+      unauthorizedListeners.delete(listener)
+    }
+  },
+  emitUnauthorized(payload: UnauthorizedPayload) {
+    if (unauthorizedListeners.size === 0) {
+      authStorage.clear()
+      if (typeof window !== "undefined") {
+        const current = `${window.location.pathname}${window.location.search}`
+        const next = current && !current.startsWith("/connexion") ? `?next=${encodeURIComponent(current)}` : ""
+        window.location.replace(`/connexion${next}`)
+      }
+      return
+    }
+    unauthorizedListeners.forEach((listener) => {
+      try {
+        listener(payload)
+      } catch {
+        /* un abonné défaillant ne doit pas bloquer les autres */
+      }
+    })
+  },
+}
+
+async function request<T>(path: string, init: RequestInit = {}, options: { requireAuth?: boolean; logoutOn401?: boolean; silentError?: boolean } = {}): Promise<T> {
+  const { requireAuth = true, logoutOn401 = true, silentError = false } = options
   const headers = new Headers(init.headers || {})
   const token = authStorage.getToken()
 
@@ -126,27 +173,37 @@ async function request<T>(path: string, init: RequestInit = {}, options: { requi
     headers.set("Content-Type", "application/json")
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    headers,
-    credentials: "include",
-  })
-
-  if (response.status === 401) {
-    if (logoutOn401) {
-      redirectToLogin()
-      showErrorToast("Votre session a expiré, reconnectez-vous.")
-    }
-    throw new Error("Session expirée")
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      headers,
+      credentials: "include",
+    })
+  } catch {
+    throw new ApiError("Serveur injoignable. Vérifiez votre connexion.", 0, "network")
   }
 
   const isJson = response.headers.get("content-type")?.includes("application/json") ?? false
-  const payload = isJson ? await response.json() : await response.text()
+  const payload = isJson ? await response.json().catch(() => null) : await response.text().catch(() => "")
 
   if (!response.ok) {
-    const message = typeof payload === "string" ? payload : payload?.message || payload?.error || "Une erreur est survenue"
-    showErrorToast(message)
-    throw new Error(message)
+    const message =
+      typeof payload === "string"
+        ? payload
+        : payload?.message || payload?.error || "Une erreur est survenue"
+    const code = typeof payload === "object" && payload ? payload?.code : undefined
+
+    if (response.status === 401 && logoutOn401) {
+      // La session est perdue : on prévient le provider qui vide l'état local,
+      // le cache et redirige vers la connexion. Pas de toast ici pour éviter
+      // les doublons ; le provider affiche un message unique.
+      authEvents.emitUnauthorized({ status: 401, message, path })
+      throw new ApiError(message || "Session expirée", 401, code || "unauthorized")
+    }
+
+    if (!silentError) showErrorToast(message)
+    throw new ApiError(message, response.status, code)
   }
 
   return (payload ?? null) as T
@@ -167,6 +224,7 @@ const toUser = (raw: any): User => ({
   id: Number(raw?.id ?? raw?.user_id ?? 0),
   name: safeString(raw?.nom ?? raw?.name ?? raw?.login ?? "Utilisateur"),
   login: safeString(raw?.login ?? ""),
+  email: raw?.email ? safeString(raw.email) : null,
   role: (raw?.role ?? "serveur") as Role,
   status: (raw?.statut_compte ?? raw?.status ?? "actif") as AccountStatus,
   roleDemande: (raw?.role_demande ?? raw?.requestedRole ?? null) as RequestedRole | null,
@@ -281,28 +339,42 @@ const toModeLabel = (value: string | undefined) => {
 export const api = {
   auth: {
     me: async () => {
-      const response = await request<{ user: any }>('/auth/me', {}, { requireAuth: true, logoutOn401: false })
+      const response = await request<{ user: any }>('/auth/me', {}, { requireAuth: true, logoutOn401: false, silentError: true })
       return { user: toUser(response.user) }
     },
-    login: async (login: string, password: string) => {
+    login: async (email: string, password: string) => {
       const response = await request<{ token: string; user: any }>('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ login, mot_de_passe: password }),
-      })
+        body: JSON.stringify({ email, mot_de_passe: password }),
+      }, { requireAuth: false, logoutOn401: false, silentError: true })
       return { token: response.token, user: toUser(response.user) }
     },
-    register: async (name: string, login: string, password: string, roleDemande: RequestedRole) => {
+    register: async (name: string, email: string, password: string, roleDemande: RequestedRole) => {
       const response = await request<{ message: string; user: any }>('/auth/register', {
         method: 'POST',
-        body: JSON.stringify({ nom: name, login, mot_de_passe: password, role_demande: roleDemande }),
-      })
+        body: JSON.stringify({ nom: name, email, mot_de_passe: password, role_demande: roleDemande }),
+      }, { requireAuth: false, logoutOn401: false, silentError: true })
+      return { message: response.message, user: toUser(response.user) }
+    },
+    googleLogin: async (credential: string) => {
+      const response = await request<{ token: string; user: any }>('/auth/google/login', {
+        method: 'POST',
+        body: JSON.stringify({ credential }),
+      }, { requireAuth: false, logoutOn401: false, silentError: true })
+      return { token: response.token, user: toUser(response.user) }
+    },
+    googleRegister: async (credential: string, roleDemande: RequestedRole) => {
+      const response = await request<{ message: string; user: any }>('/auth/google/register', {
+        method: 'POST',
+        body: JSON.stringify({ credential, role_demande: roleDemande }),
+      }, { requireAuth: false, logoutOn401: false, silentError: true })
       return { message: response.message, user: toUser(response.user) }
     },
     changePassword: async (oldPassword: string, newPassword: string) => {
       const response = await request<{ message: string }>('/auth/password', {
         method: 'PATCH',
         body: JSON.stringify({ ancien_mot_de_passe: oldPassword, nouveau_mot_de_passe: newPassword }),
-      })
+      }, { logoutOn401: false })
       return response
     },
   },
@@ -555,6 +627,13 @@ export const api = {
     remove: async (id: number) => {
       await request(`/users/${id}`, { method: 'DELETE' })
       return true
+    },
+    resetPassword: async (id: number, password: string) => {
+      const result = await request<{ message: string }>(`/users/${id}/password`, {
+        method: 'PATCH',
+        body: JSON.stringify({ nouveau_mot_de_passe: password }),
+      })
+      return result
     },
   },
 

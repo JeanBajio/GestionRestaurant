@@ -10,6 +10,7 @@ const authController = {
         id: user.id,
         nom: user.nom,
         login: user.login,
+        email: user.email,
         statut_compte: user.statut_compte,
         role: user.role,
       },
@@ -18,6 +19,26 @@ const authController = {
 
   login: asyncHandler(async (req, res) => {
     const data = await authService.login(req.body);
+    res.status(200).json(data);
+  }),
+
+  googleRegister: asyncHandler(async (req, res) => {
+    const user = await authService.googleRegister(req.body);
+    res.status(201).json({
+      message: 'Compte créé avec Google. En attente de validation.',
+      user: {
+        id: user.id,
+        nom: user.nom,
+        login: user.login,
+        email: user.email,
+        statut_compte: user.statut_compte,
+        role: user.role,
+      },
+    });
+  }),
+
+  googleLogin: asyncHandler(async (req, res) => {
+    const data = await authService.googleLogin(req.body);
     res.status(200).json(data);
   }),
 

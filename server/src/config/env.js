@@ -12,6 +12,8 @@ const env = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '12h',
   clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',
   uploadPath: process.env.UPLOAD_PATH || 'uploads',
+  // Identifiant OAuth 2.0 (type « application Web ») créé dans Google Cloud Console.
+  googleClientId: process.env.GOOGLE_CLIENT_ID || '',
 };
 
 module.exports = env;

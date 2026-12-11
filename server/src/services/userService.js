@@ -3,12 +3,14 @@ const auditService = require('./auditService');
 const AppError = require('../utils/AppError');
 const sockets = require('../sockets');
 const presence = require('../presence');
+const bcrypt = require('bcrypt');
 
 // Ne jamais renvoyer le hash du mot de passe au client.
 const toSafeUser = (user) => ({
   id: user.id,
   nom: user.nom,
   login: user.login,
+  email: user.email || null,
   role: user.role,
   role_demande: user.role_demande,
   statut_compte: user.statut_compte,
@@ -97,6 +99,29 @@ const userService = {
     });
 
     return toSafeUser(updated);
+  },
+
+  resetPassword: async (id, newPassword, actorId) => {
+    if (!newPassword || String(newPassword).length < 8) {
+      throw new AppError('Le nouveau mot de passe doit contenir au moins 8 caractères', 400);
+    }
+
+    const user = await User.findById(id);
+    if (!user) throw new AppError('Utilisateur introuvable', 404);
+
+    const passwordHash = await bcrypt.hash(String(newPassword), 10);
+    await User.update(id, {
+      mot_de_passe_hash: passwordHash,
+      tentatives_echec: 0,
+      bloque_jusqua: null,
+    });
+
+    await auditService.log(actorId, 'user_password_reset', 'users', {
+      targetUserId: Number(id),
+      login: user.login,
+    });
+
+    return { message: 'Mot de passe réinitialisé' };
   },
 
   remove: async (id, actorId) => {

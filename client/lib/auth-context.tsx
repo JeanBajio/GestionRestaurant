@@ -1,145 +1,248 @@
 "use client"
-import { createContext, useContext, useEffect, useMemo, useState } from "react"
-import { useNavigate } from "react-router-dom"
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { useLocation, useNavigate } from "react-router-dom"
+import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
-import { api, authStorage, type Role, type User } from "@/lib/api"
+import { api, ApiError, authEvents, authStorage, type Role, type User } from "@/lib/api"
+import { homeForUser, resolveNextPath } from "@/lib/authorization"
+import { queryKeys, useSessionQuery } from "@/lib/queries"
+
+export type AuthStatus = "loading" | "authenticated" | "anonymous"
+
+type SignOutOptions = {
+  /** Naviguer vers /connexion après nettoyage (défaut : true). */
+  redirect?: boolean
+  /** Ne pas afficher « Vous êtes déconnecté » (déconnexion subie). */
+  silent?: boolean
+}
 
 type AuthValue = {
   user: User | null
   token: string | null
   role: Role | null
+  status: AuthStatus
   loading: boolean
-  signIn: (login: string) => Promise<void>
-  signOut: () => void
+  sessionExpired: boolean
+  signIn: (email: string, password: string, next?: string | null) => Promise<void>
+  signInWithGoogle: (credential: string, next?: string | null) => Promise<void>
+  signOut: (options?: SignOutOptions) => void
   has: (...roles: Role[]) => boolean
+  refreshSession: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthValue | null>(null)
 
-export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null)
-  const [token, setToken] = useState<string | null>(null)
-  const [loading, setLoading] = useState<boolean>(true)
-  const navigate = useNavigate()
+const VALID_ROLES: Role[] = ["admin", "serveur", "cuisinier", "caissier"]
 
-  useEffect(() => {
-    const storedToken = authStorage.getToken()
-    const storedUser = authStorage.getUserRaw()
-
-    if (storedUser) {
-      try {
-        const parsedUser = JSON.parse(storedUser) as User | null
-        if (parsedUser?.id) {
-          setUser(parsedUser)
-        }
-      } catch {
-        authStorage.clear()
-      }
+function readStoredUser(): User | null {
+  if (typeof window === "undefined") return null
+  const raw = authStorage.getUserRaw()
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as User | null
+    if (!parsed?.id || !parsed?.role || !VALID_ROLES.includes(parsed.role)) {
+      authStorage.clear()
+      return null
     }
+    return parsed
+  } catch {
+    authStorage.clear()
+    return null
+  }
+}
 
-    if (!storedToken) {
-      setUser(null)
-      setToken(null)
-      setLoading(false)
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const queryClient = useQueryClient()
+
+  // Le token et l'utilisateur sont lus de façon synchrone (sessionStorage) pour
+  // éviter un état « non connecté » transitoire. La session reste néanmoins
+  // « en cours de validation » tant que /auth/me n'a pas répondu.
+  const initialState = useRef<{ token: string | null; user: User | null; status: AuthStatus } | null>(null)
+  if (!initialState.current) {
+    const storedToken = authStorage.getToken()
+    initialState.current = {
+      token: storedToken,
+      user: storedToken ? readStoredUser() : null,
+      status: storedToken ? "loading" : "anonymous",
+    }
+  }
+
+  const [token, setToken] = useState<string | null>(initialState.current.token)
+  const [user, setUser] = useState<User | null>(initialState.current.user)
+  const [status, setStatus] = useState<AuthStatus>(initialState.current.status)
+  const [sessionExpired, setSessionExpired] = useState(false)
+  const lastSessionError = useRef<string | null>(null)
+
+  const session = useSessionQuery(token)
+  const sessionUser = session.data?.user ?? null
+
+  const routeNext = useMemo(() => new URLSearchParams(location.search).get("next"), [location.search])
+
+  /**
+   * Compense une session perdue : purge le stockage, l'état React et TOUT le
+   * cache React Query (données liées à l'utilisateur précédent), puis redirige
+   * vers la connexion en conservant la destination initiale.
+   */
+  const expireSession = useCallback((message?: string) => {
+    const detail = String(message || "").trim()
+    authStorage.clear()
+    setUser(null)
+    setToken(null)
+    setStatus("anonymous")
+    setSessionExpired(true)
+    lastSessionError.current = null
+
+    void queryClient.cancelQueries()
+    queryClient.clear()
+
+    toast.error(detail && !/token|session|invalide|expir/i.test(detail)
+      ? detail
+      : "Votre session a expiré, reconnectez-vous.")
+
+    // La redirection est laissée à la garde de route (une seule décision par
+    // rendu). Elle utilise `sessionExpired` pour ajouter `reason=session` et
+    // éviter toute double navigation qui imbriquerait les paramètres `next`.
+  }, [queryClient])
+
+  // La session serveur est la source de vérité : on réhydrate l'utilisateur
+  // (rôle, statut, e-mail) à chaque /auth/me réussi.
+  useEffect(() => {
+    if (!token || !sessionUser) return
+    setUser(sessionUser)
+    setStatus("authenticated")
+    setSessionExpired(false)
+    lastSessionError.current = null
+    authStorage.set(token, sessionUser)
+  }, [sessionUser, token])
+
+  // Échec de validation de session : compensation complète.
+  useEffect(() => {
+    if (!token || !session.isError) return
+
+    const error = session.error
+    const statusCode = error instanceof ApiError ? error.status : 0
+    const message = error instanceof Error ? error.message : "Session invalide"
+    const key = `${token}:${statusCode}:${message}`
+    if (lastSessionError.current === key) return
+    lastSessionError.current = key
+
+    if (statusCode === 401 || statusCode === 403) {
+      expireSession(message)
       return
     }
 
-    setLoading(true)
-    setToken(storedToken)
+    // Panne réseau / 5xx : on ne déconnecte pas brutalement un utilisateur qui
+    // possède déjà une session locale, mais on ne prétend pas non plus qu'elle
+    // est validée s'il n'y a aucun utilisateur en cache.
+    setStatus(user ? "authenticated" : "anonymous")
+    toast.error("Vérification de session impossible. Le serveur est injoignable.")
+  }, [expireSession, session.error, session.isError, token, user])
 
-    api.auth.me()
-      .then(({ user: currentUser }) => {
-        setUser(currentUser)
-        setToken(storedToken)
-        // Source de vérité = serveur : si le rôle/statut a changé, on l'applique.
-        authStorage.set(storedToken, currentUser)
-      })
-      .catch((error) => {
-        const message = error instanceof Error ? error.message : ""
-        if (message.includes("Session expirée") || message.includes("Token") || message.includes("401")) {
-          setUser(null)
-          setToken(null)
-          authStorage.clear()
-          if (typeof window !== "undefined" && !["/", "/connexion", "/inscription", "/en-attente", "/reinitialiser"].includes(window.location.pathname)) {
-            navigate("/connexion")
-          }
-          return
-        }
+  // Toute requête API qui reçoit un 401 (hors /auth/me) déclenche la même
+  // compensation, y compris les mutations et les requêtes de fond.
+  useEffect(() => authEvents.onUnauthorized(({ message }) => {
+    expireSession(message)
+  }), [expireSession])
 
-        toast.error("Serveur injoignable")
-      })
-      .finally(() => setLoading(false))
-  }, [navigate])
+  const openSession = useCallback((next: { token: string; user: User }, requestedNext?: string | null) => {
+    // Purge du cache précédent avant d'hydrater la nouvelle identité.
+    void queryClient.cancelQueries()
+    queryClient.clear()
+
+    authStorage.set(next.token, next.user)
+    setUser(next.user)
+    setToken(next.token)
+    setStatus("authenticated")
+    setSessionExpired(false)
+    lastSessionError.current = null
+
+    // Cache de session immédiat : évite un écran de chargement après connexion.
+    queryClient.setQueryData(queryKeys.session(next.token), { user: next.user })
+
+    navigate(resolveNextPath(requestedNext ?? routeNext, next.user), { replace: true })
+  }, [navigate, queryClient, routeNext])
+
+  const handleLoginError = useCallback((error: unknown) => {
+    const message = error instanceof Error ? error.message : "Une erreur est survenue"
+
+    // Rollback : aucune session partielle ne doit subsister après un échec.
+    authStorage.clear()
+    setUser(null)
+    setToken(null)
+    setStatus("anonymous")
+    lastSessionError.current = null
+    void queryClient.cancelQueries()
+    queryClient.clear()
+
+    toast.error(message || "Identifiants invalides")
+    if (typeof window !== "undefined" && window.location.pathname !== "/connexion") {
+      navigate("/connexion", { replace: true })
+    }
+  }, [navigate, queryClient])
+
+  const signIn = useCallback(async (email: string, password: string, next?: string | null) => {
+    const enteredEmail = String(email || "").trim()
+    const enteredPassword = String(password || "")
+
+    if (!enteredEmail || !enteredPassword) {
+      toast.error("Saisissez votre adresse e-mail et votre mot de passe.")
+      return
+    }
+
+    try {
+      openSession(await api.auth.login(enteredEmail, enteredPassword), next)
+    } catch (error) {
+      handleLoginError(error)
+    }
+  }, [handleLoginError, openSession])
+
+  const signInWithGoogle = useCallback(async (credential: string, next?: string | null) => {
+    try {
+      openSession(await api.auth.googleLogin(credential), next)
+    } catch (error) {
+      handleLoginError(error)
+    }
+  }, [handleLoginError, openSession])
+
+  const signOut = useCallback((options: SignOutOptions = {}) => {
+    const { redirect = true, silent = false } = options
+
+    authStorage.clear()
+    setUser(null)
+    setToken(null)
+    setStatus("anonymous")
+    setSessionExpired(false)
+    lastSessionError.current = null
+
+    void queryClient.cancelQueries()
+    queryClient.clear()
+
+    if (redirect) navigate("/connexion", { replace: true })
+    if (!silent) toast.success("Vous êtes déconnecté.")
+  }, [navigate, queryClient])
+
+  const refreshSession = useCallback(async () => {
+    if (!token) return
+    await queryClient.invalidateQueries({ queryKey: queryKeys.session(token) })
+  }, [queryClient, token])
 
   const value = useMemo<AuthValue>(() => ({
     user,
     token,
-    role: user?.role || null,
-    loading,
-    async signIn(login: string) {
-      const loginInput = document.getElementById("login") as HTMLInputElement | null
-      const passwordInput = document.getElementById("password") as HTMLInputElement | null
-      const enteredLogin = (loginInput?.value || login || "").trim()
-      const password = (passwordInput?.value || "").trim()
-
-      if (!enteredLogin || !password) {
-        toast.error("Saisissez votre identifiant et votre mot de passe.")
-        return
-      }
-
-      try {
-        const session = await api.auth.login(enteredLogin, password)
-        setUser(session.user)
-        setToken(session.token)
-        authStorage.set(session.token, session.user)
-
-        const next = session.user.status === "en_attente"
-          ? "/en-attente"
-          : session.user.role === "admin"
-            ? "/tableau-de-bord"
-            : session.user.role === "serveur"
-              ? "/salle"
-              : session.user.role === "cuisinier"
-                ? "/cuisine"
-                : "/caisse"
-
-        navigate(next)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Une erreur est survenue"
-        setUser(null)
-        setToken(null)
-        authStorage.clear()
-
-        if (message.toLowerCase().includes("en attente") || message.toLowerCase().includes("validation")) {
-          navigate("/en-attente")
-          toast.error(message)
-          return
-        }
-
-        if (message.toLowerCase().includes("inactif") || message.toLowerCase().includes("désactivé") || message.toLowerCase().includes("compte désactivé") || message.toLowerCase().includes("compte non actif")) {
-          toast.error("Compte désactivé")
-        } else {
-          toast.error(message || "Identifiants invalides")
-        }
-
-        navigate("/connexion")
-      }
-    },
-    signOut() {
-      setUser(null)
-      setToken(null)
-      authStorage.clear()
-      toast.success("Vous êtes déconnecté.")
-      if (typeof window !== "undefined") {
-        window.location.assign("/connexion")
-      } else {
-        navigate("/connexion")
-      }
-    },
+    role: user?.role ?? null,
+    status,
+    loading: status === "loading",
+    sessionExpired,
+    signIn,
+    signInWithGoogle,
+    signOut,
     has(...roles) {
-      return !!user && roles.includes(user.role)
+      return Boolean(user && roles.includes(user.role))
     },
-  }), [loading, navigate, token, user])
+    refreshSession,
+  }), [refreshSession, sessionExpired, signIn, signInWithGoogle, signOut, status, token, user])
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }
@@ -149,3 +252,6 @@ export function useAuth() {
   if (!value) throw new Error("useAuth doit être utilisé dans AuthProvider")
   return value
 }
+
+/** Destination d'accueil exposée pour les composants de navigation. */
+export { homeForUser }

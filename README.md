@@ -18,7 +18,7 @@ L'application est pensée pour fonctionner en local, sur le réseau du restauran
 
 | Partie | Technologies |
 | --- | --- |
-| Frontend | React 19, Vite 7, TypeScript, React Router, Socket.IO Client, Tailwind CSS |
+| Frontend | React 19, Vite 7, TypeScript, React Router, React Hook Form, Zod, Socket.IO Client, Tailwind CSS |
 | Backend | Node.js, Express 4, Socket.IO, JWT, bcrypt, Multer, Sharp, PDFKit |
 | Base de données | MySQL 8 / MariaDB (utf8mb4) |
 | Tests | Jest |
@@ -70,6 +70,9 @@ mysql -u root -p < database/seed.sql
 
 Sous XAMPP / WAMP, ouvrez **phpMyAdmin** et importez `database/schema.sql`, puis `database/seed.sql`.
 
+> `database/seed.sql` est **idempotent** : il peut être rejoué sur une base déjà peuplée sans créer de doublons ni modifier les comptes, tables, catégories, articles, commandes ou paiements existants.
+> Il est conçu pour une base fraîche créée par `database/schema.sql`. Ne l'importez pas sur une base de production contenant de vraies données.
+
 ### 2. API (backend)
 
 ```bash
@@ -88,10 +91,13 @@ DB_PORT=3306
 DB_NAME=restaurant_db
 DB_USER=root
 DB_PASSWORD=
+# Connexion utilisée par Prisma (introspection et prisma db push)
+DATABASE_URL="mysql://root@127.0.0.1:3306/restaurant_db"
 JWT_SECRET=change_this_secret
 JWT_EXPIRES_IN=12h
 CLIENT_URL=http://localhost:5173
 UPLOAD_PATH=uploads
+GOOGLE_CLIENT_ID=
 ```
 
 L'API démarre sur <http://localhost:5000>. Vérification rapide : `GET /health` renvoie `{"ok":true}`.
@@ -112,6 +118,7 @@ Le fichier `client/.env.example` contient :
 
 ```env
 VITE_API_URL=http://localhost:5000/api
+VITE_GOOGLE_CLIENT_ID=
 ```
 
 ### 4. Tout installer depuis la racine (optionnel)
@@ -122,16 +129,129 @@ npm run install:all
 
 ## Comptes de démonstration
 
-Après import de `database/seed.sql`, un compte administrateur est créé :
+Après import de `database/seed.sql`, **24 comptes** sont disponibles. Les serveurs, cuisiniers et caissiers se créent normalement depuis l'écran d'inscription, puis sont validés par l'administrateur dans **Personnel** ; ce seed les crée directement pour couvrir tous les rôles et tous les statuts.
 
-| Rôle | Identifiant | Mot de passe |
+### Comptes actifs
+
+| Nom | E-mail de connexion | Rôle | Mot de passe |
+| --- | --- | --- | --- |
+| Andry Randria | `admin@varyco.mg` | Administrateur | `admin1234` |
+| Fanja Randrianasolo | `fanja@varyco.mg` | Administrateur | `demo1234` |
+| Miora Rakoto | `serveur@varyco.mg` | Serveur | `demo1234` |
+| Tahiry Andriamihaja | `tahiry@varyco.mg` | Serveur | `demo1234` |
+| Norlande Rakoto | `norlande@varyco.mg` | Serveur | `demo1234` |
+| Rabe lafaratra | `rabe@varyco.mg` | Serveur | `Rabe2026!` |
+| Randria Andrianarivo | `randria@varyco.mg` | Serveur | `demo1234` |
+| Njaka Rasoanaivo | `njaka@varyco.mg` | Serveur | `demo1234` |
+| Fara Ramanantsoa | `fara@varyco.mg` | Serveur | `demo1234` |
+| Haja Rakoto | `haja@varyco.mg` | Serveur | `demo1234` |
+| Hery Rabe | `cuisine@varyco.mg` | Cuisinier | `demo1234` |
+| Bajio Rakotondrazaka | `bajio@varyco.mg` | Cuisinier | `demo1234` |
+| Soa Ratsimba | `soa@varyco.mg` | Cuisinier | `demo1234` |
+| Jean Razafindrakoto | `jean@varyco.mg` | Caissier | `Jean2026!` |
+| Voahangy Razafimahatratra | `voahangy@varyco.mg` | Caissier | `demo1234` |
+| Tiana Andrianjafy | `tiana@varyco.mg` | Caissier | `demo1234` |
+
+### Demandes en attente
+
+| Nom | E-mail de connexion | Poste demandé | Mot de passe |
+| --- | --- | --- | --- |
+| Kanto Rabemananjara | `kanto@varyco.mg` | Serveur | `demo1234` |
+| Mamy Rakotondrabe | `mamy@varyco.mg` | Cuisinier | `demo1234` |
+| Sitraka Ravelojaona | `sitraka@varyco.mg` | Caissier | `demo1234` |
+| Fenosoa Ranaivo | `fenosoa@varyco.mg` | Serveur | Compte Google |
+
+### Cas particuliers
+
+| Nom | E-mail de connexion | Cas couvert |
 | --- | --- | --- |
-| Admin | `admin` | `admin1234` |
+| Rado Raveloson | `rado@varyco.mg` | Compte actif temporairement bloqué (5 échecs) — mot de passe `demo1234` |
+| Lalaina Ravelonarivo | `lalaina@varyco.mg` | Compte Google actif, sans mot de passe local |
+| Nirina Andrianina | `nirina@varyco.mg` | Compte serveur désactivé (`inactif`) — mot de passe `demo1234` |
+| Jocelyn Rabe | `jocelyn@varyco.mg` | Compte cuisinier désactivé (`inactif`) — mot de passe `demo1234` |
 
-Les comptes **serveur**, **cuisinier** et **caissier** se créent depuis l'écran d'inscription, puis sont validés par l'administrateur dans **Personnel** (attribution du rôle).
+> La connexion se fait avec l'**adresse e-mail**. L'ancien identifiant (`login`) reste accepté en secours.
+> `rado@varyco.mg` est bloqué pendant 10 minutes après l'import du seed : attendez la fin du blocage ou réinitialisez son mot de passe depuis **Personnel**.
+
+### Contenu du jeu de données
+
+`database/seed.sql` couvre tout le secteur fonctionnel :
+
+- **12 tables** : 7 occupées et 5 libres ;
+- **8 catégories** et **50 articles** : petit-déjeuner, entrées, plats, grillades, accompagnements, boissons, desserts, menus — dont 3 articles en rupture ;
+- **42 commandes** réparties sur 45 jours, avec les **7 statuts** représentés le jour même (`envoyee`, `recue`, `en_preparation`, `pret`, `servie`, `payee`, `annulee`) ;
+- **29 paiements** : espèces, mobile money et carte, avec remises, paiement regroupant plusieurs commandes et un paiement annulé ;
+- des **plats du jour** pour aujourd'hui et les jours précédents ;
+- **72 entrées de journal d'audit** : validations de comptes, connexions, annulations, modifications de carte, de tables, encaissements, etc.
+
+## Connexion par e-mail
+
+- La table `users` possède une colonne `email` unique, utilisée comme identifiant de connexion.
+- Le formulaire d'inscription demande le nom, l'e-mail, le mot de passe et le poste. L'identifiant interne (`login`) est généré automatiquement à partir de l'e-mail.
+- Le formulaire de connexion valide le format de l'e-mail avant l'envoi.
+- Les comptes existants ont reçu une adresse `prenom@varyco.mg` via la migration `database/migrations/002_user_email_login.sql`. Modifiez-la si nécessaire avant la mise en production.
 
 > 🔐 Changez le mot de passe de démonstration avant toute utilisation réelle.
 > Il peut être modifié via l'endpoint `PATCH /api/auth/password` (authentifié).
+
+## Connexion avec Google
+
+Les écrans **Connexion** et **Inscription** proposent un bouton officiel **Continuer avec Google**. Le jeton d'identité Google est vérifié côté serveur (signature, émetteur et audience) avant toute ouverture de session.
+
+- **Inscription avec Google** : le compte est créé avec l'adresse e-mail et l'avatar Google, le poste choisi sur la page, puis reste `en_attente` jusqu'à la validation par un administrateur.
+- **Connexion avec Google** : réservée aux comptes déjà associés à Google et actifs. Un compte en attente est redirigé vers l'écran d'attente.
+- Les comptes existants sans adresse e-mail continuent de se connecter avec leur mot de passe. Pour les associer à Google, il faut renseigner `email` / `google_id` (ou recréer le compte avec Google).
+
+### Configuration Google Cloud
+
+1. Dans [Google Cloud Console](https://console.cloud.google.com/), créez (ou sélectionnez) un projet.
+2. Configurez l'**écran de consentement OAuth** : type *Externe*, nom de l'application, e-mail d'assistance, scopes `openid`, `email`, `profile`.
+3. Dans **API et services → Identifiants**, créez un **ID client OAuth 2.0** de type **Application Web**.
+4. Ajoutez l'origine JavaScript autorisée `http://localhost:5173` (et l'adresse de production le cas échéant). Aucune URL de redirection n'est nécessaire.
+5. Copiez l'identifiant client dans les deux fichiers `.env` :
+
+   ```env
+   # server/.env
+   GOOGLE_CLIENT_ID=xxxxx.apps.googleusercontent.com
+
+   # client/.env
+   VITE_GOOGLE_CLIENT_ID=xxxxx.apps.googleusercontent.com
+   ```
+
+6. Redémarrez l'API et le serveur Vite. Pour une version de production, relancez `npm run build` (la variable `VITE_*` est intégrée au build).
+
+> Le secret client n'est pas utilisé : l'application emploie le flux « Sign in with Google » à base de jeton d'identité.
+
+### Migration d'une base existante
+
+`database/schema.sql` intègre désormais les colonnes `email`, `google_id` et `avatar_url`. Pour une base déjà installée, appliquez uniquement la migration (sans perte de données) :
+
+```bash
+mysql -u root -p < database/migrations/001_google_auth.sql
+mysql -u root -p < database/migrations/002_user_email_login.sql
+```
+
+## Prisma
+
+Le projet utilise `mysql2` à l'exécution, et **Prisma** pour l'introspection du schéma et la génération du client.
+
+Depuis `server/` :
+
+```bash
+npm run prisma:pull       # introspecte la base vers prisma/schema.prisma
+npm run prisma:generate   # génère @prisma/client
+npm run prisma:push       # vérifie / synchronise le schéma avec MySQL
+npm run prisma:validate   # valide le schéma
+npm run prisma:studio     # ouvre Prisma Studio
+npm run prisma:sync       # enchaîne pull -> generate -> push
+```
+
+Les mêmes commandes sont disponibles depuis la racine avec `npm run prisma:<action>`.
+Le lanceur se trouve dans `server/scripts/prisma-command.js`.
+
+La connexion est lue depuis `DATABASE_URL` dans `server/.env` via `server/prisma.config.js`.
+
+Prisma 7 nécessite un adaptateur de pilote : le client est exposé dans `server/src/config/prisma.js` et utilise `@prisma/adapter-mariadb` (compatible MySQL / MariaDB).
 
 ## Scripts utiles
 
@@ -152,6 +272,12 @@ Depuis `server/` :
 | `npm start` | API en mode production |
 | `npm test` | Tests Jest |
 | `npm run seed:images` | Télécharge les images de démonstration (nécessite Internet) |
+| `npm run prisma:pull` | Introspecte la base vers `prisma/schema.prisma` |
+| `npm run prisma:generate` | Génère le client Prisma |
+| `npm run prisma:push` | Synchronise `prisma/schema.prisma` avec la base |
+| `npm run prisma:sync` | Enchaîne `pull` → `generate` → `push` |
+| `npm run prisma:studio` | Ouvre Prisma Studio |
+| `npm run prisma:validate` | Valide le schéma Prisma |
 
 ## Rôles et cycle de vie d'une commande
 
@@ -193,6 +319,7 @@ Règles principales :
 
 ## Documentation
 
+- `docs/utilisateurs-roles-mots-de-passe.md` : comptes existants, droits par rôle et procédures de réinitialisation.
 - `docs/migration-plan.md` : correspondance entre l'ancien frontend mocké et les endpoints Express.
 - `docs/README.md` : espace de documentation du projet.
 
