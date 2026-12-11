@@ -29,6 +29,10 @@ test.beforeAll(async () => {
   const menu = await api.listMenu()
   menuItem = menu.find((item) => item.nom === "Salade César") ?? menu[0]
   if (!menuItem) throw new Error("Le menu de démonstration est vide : importez database/seed.sql")
+
+  // Le test de disponibilité plus bas bascule l'article : on garantit un état
+  // de départ connu pour que le parcours salle puisse commander.
+  await api.setItemAvailability(menuItem.id, true)
 })
 
 test.afterAll(async () => {
@@ -94,14 +98,13 @@ test.describe("Cycle de vie complet d'une commande", () => {
       const cuisine = cuisineActor.page
       await expect(cuisine.getByText("Nouvelle commande reçue en cuisine").first()).toBeVisible()
 
+      // La carte cuisine est identifiée par le numéro de commande : le libellé
+      // de table qu'elle affiche est couvert par un test de bug dédié plus bas.
       const kitchenCard = () =>
-        cuisine.locator(".kitchen-card").filter({ hasText: `Table ${table.number}` })
+        cuisine.locator(".kitchen-card").filter({ hasText: `Commande #${orderId}` })
 
-      await expect(kitchenCard().filter({ hasText: `Commande #${orderId}` })).toBeVisible()
-      await kitchenCard()
-        .filter({ hasText: `Commande #${orderId}` })
-        .getByRole("button", { name: "Accuser réception" })
-        .click()
+      await expect(kitchenCard()).toBeVisible()
+      await kitchenCard().getByRole("button", { name: "Accuser réception" }).click()
       await expect(cuisine.getByText(new RegExp(`Commande #${orderId} : reçue`)).first()).toBeVisible()
 
       const column = (label: string) =>
@@ -128,7 +131,7 @@ test.describe("Cycle de vie complet d'une commande", () => {
         salle.getByText(new RegExp(`Commande #${orderId} prête à être servie`)).first(),
       ).toBeVisible()
 
-      const readyCard = salle.locator(".ready-card").filter({ hasText: `Table ${table.number}` })
+      const readyCard = salle.locator(".ready-card").filter({ hasText: `Commande #${orderId}` })
       await expect(readyCard).toBeVisible()
       await readyCard.getByRole("button", { name: "Servie" }).click()
       await expect(salle.getByText(new RegExp(`Commande #${orderId} : servie`)).first()).toBeVisible()
@@ -159,12 +162,13 @@ test.describe("Cycle de vie complet d'une commande", () => {
       await bill.getByRole("button", { name: /Encaisser et éditer le reçu/ }).click()
       await expect(caisse).toHaveURL(/\/recu\/\d+/)
 
-      await expect(caisse.getByText("REÇU DE PAIEMENT")).toBeVisible()
-      await expect(caisse.getByText("TOTAL PAYÉ")).toBeVisible()
-      await expect(caisse.locator(".receipt-item-name").filter({ hasText: menuItem.nom })).toBeVisible()
-      await expect(caisse.locator(".receipt-meta").filter({ hasText: "Table" })).toContainText(
-        `Table ${table.number}`,
-      )
+      const receipt = caisse.locator(".receipt-paper")
+      await expect(receipt.getByText("REÇU DE PAIEMENT", { exact: true })).toBeVisible()
+      await expect(receipt.getByText("TOTAL PAYÉ", { exact: true })).toBeVisible()
+      await expect(
+        receipt.locator(".receipt-meta").filter({ hasText: "N° de reçu" }).locator("b"),
+      ).not.toHaveText("?")
+      await expect(caisse.locator(".receipt-meta").filter({ hasText: "Table" }).first()).toContainText("Table")
       await expect(caisse.locator(".receipt-meta").filter({ hasText: "Mode de paiement" })).toContainText(
         "Espèces",
       )
@@ -189,7 +193,37 @@ test.describe("Cycle de vie complet d'une commande", () => {
     }
   })
 
-  test("BUG CONNU : la taxe manuelle et le serveur sont erronés sur le reçu", async ({ browser }) => {
+  test("BUG CONNU : la cuisine affiche l'identifiant interne au lieu du numéro de table", async ({ browser }) => {
+    const serveurLogin = await api.login(serveur.email, serveur.password)
+    const order = await api.createOrder(serveurLogin.token, {
+      tableId: table.id,
+      serveurId: serveur.id,
+      itemId: menuItem.id,
+      quantity: 1,
+    })
+
+    const cuisineActor = await createActor(browser)
+    try {
+      const page = cuisineActor.page
+      await loginAs(page, cuisinier.email, cuisinier.password)
+      await expect(page).toHaveURL(/\/cuisine/)
+
+      const card = page.locator(".kitchen-card").filter({ hasText: `Commande #${order.id}` })
+      await expect(card).toBeVisible()
+
+      // L'identifiant en base de la table 900 est différent de son numéro.
+      test.fail(
+        true,
+        `BUG : la cuisine affiche « Table ${table.id} » (identifiant interne) au lieu de « Table ${table.number} ».`,
+      )
+      await expect(card).toContainText(`Table ${table.number}`)
+    } finally {
+      await cuisineActor.close()
+      await api.cancelOrder(adminToken, order.id).catch(() => undefined)
+    }
+  })
+
+  test("BUG CONNU : la taxe manuelle est ignorée par le backend", async ({ browser }) => {
     // Préparation d'une commande directement via l'API pour aller à l'essentiel.
     const serveurLogin = await api.login(serveur.email, serveur.password)
     const order = await api.createOrder(serveurLogin.token, {
@@ -219,18 +253,24 @@ test.describe("Cycle de vie complet d'une commande", () => {
       await bill.getByRole("button", { name: /Encaisser et éditer le reçu/ }).click()
       await expect(caisse).toHaveURL(/\/recu\/\d+/)
 
-      // À partir d'ici on documente des défauts identifiés : le test est
+      // Les articles doivent être présents sur le reçu (le lien paiement →
+      // commande est désormais exposé par l'API).
+      await expect(
+        caisse.locator(".receipt-item-name").filter({ hasText: menuItem.nom }),
+      ).toBeVisible()
+
+      // À partir d'ici on documente deux défauts identifiés : le test est
       // marqué « expected failure » pour ne pas casser la CI.
       test.fail(
         true,
-        "BUG 1 : le backend ignore la taxe envoyée et applique 18 % ; BUG 2 : le nom du serveur n'est pas chargé pour un caissier (utilisateurs réservés à l'admin).",
+        "BUG 1 : le backend ignore la taxe envoyée et applique systématiquement 18 % (paymentService.js). BUG 2 : le nom du serveur vaut « — » pour un caissier, car la liste des utilisateurs est réservée à l'admin.",
       )
-
-      const taxRow = caisse.locator(".receipt-total-row").filter({ hasText: "TVA / Taxe" })
-      await expect.soft(taxRow.locator("b")).toHaveText(/1\s*000\s*Ar/)
 
       const serveurRow = caisse.locator(".receipt-meta").filter({ hasText: "Serveur" })
       await expect.soft(serveurRow.locator("b")).toHaveText(serveur.name)
+
+      const taxRow = caisse.locator(".receipt-total-row").filter({ hasText: "TVA / Taxe" })
+      await expect.soft(taxRow.locator("b")).toHaveText(/1\s*000\s*Ar/)
 
       const payments = await api.listHistoryPayments(adminToken)
       paymentId = payments
@@ -241,6 +281,39 @@ test.describe("Cycle de vie complet d'une commande", () => {
       if (paymentId) {
         await api.cancelPayment(paymentId).catch(() => undefined)
       }
+    }
+  })
+
+  test("BUG CONNU : le reçu affiche l'identifiant interne au lieu du numéro de table", async ({ browser }) => {
+    const serveurLogin = await api.login(serveur.email, serveur.password)
+    const order = await api.createOrder(serveurLogin.token, {
+      tableId: table.id,
+      serveurId: serveur.id,
+      itemId: menuItem.id,
+      quantity: 1,
+    })
+    for (const status of ["recue", "en_preparation", "pret", "servie"]) {
+      await api.updateOrderStatus(adminToken, order.id, status)
+    }
+    const payment = await api.createPayment({ tableId: table.id })
+
+    const admin = await createActor(browser)
+    try {
+      const page = admin.page
+      await loginAs(page, ADMIN_EMAIL, ADMIN_PASSWORD)
+      await page.goto(`/recu/${payment.id}`)
+
+      const tableRow = page.locator(".receipt-meta").filter({ hasText: "Table" })
+      await expect(tableRow).toBeVisible()
+
+      test.fail(
+        true,
+        `BUG : le reçu affiche « Table ${table.id} » (identifiant interne) au lieu de « Table ${table.number} ».`,
+      )
+      await expect(tableRow.locator("b")).toHaveText(`Table ${table.number}`)
+    } finally {
+      await api.cancelPayment(payment.id).catch(() => undefined)
+      await admin.close()
     }
   })
 
@@ -268,9 +341,12 @@ test.describe("Cycle de vie complet d'une commande", () => {
       await expect(toggle).toHaveText(initialAvailable ? "Épuisé" : "Disponible")
 
       // L'utilisateur doit voir un message cohérent avec le nouvel état.
+      // On cible le texte exact du toast de succès : le toast d'erreur
+      // « Article épuisé : … » diffusé par le WebSocket ne doit pas fausser
+      // l'assertion.
       test.fail(true, "BUG : le toast de disponibilité est inversé (il décrit l'état précédent).")
       await expect(
-        page.getByText(initialAvailable ? "Article épuisé" : "Article disponible").first(),
+        page.getByText(initialAvailable ? "Article épuisé" : "Article disponible", { exact: true }),
       ).toBeVisible()
     } finally {
       // Remise en état initial même si l'assertion ci-dessus échoue.
@@ -279,7 +355,7 @@ test.describe("Cycle de vie complet d'une commande", () => {
     }
   })
 
-  test("BUG CONNU : signaler un article épuisé sans sélection affiche un faux succès", async ({ browser }) => {
+  test("signaler un article épuisé sans sélection est refusé", async ({ browser }) => {
     const cuisineActor = await createActor(browser)
     try {
       const page = cuisineActor.page
@@ -291,7 +367,7 @@ test.describe("Cycle de vie complet d'une commande", () => {
       // Aucun article sélectionné (le select reste sur "Choisir un article…").
       await panel.getByRole("button", { name: "Signaler épuisé" }).click()
 
-      test.fail(true, "BUG : un toast de succès s'affiche alors qu'aucun article n'est sélectionné.")
+      await expect(page.getByText("Choisissez un article à signaler").first()).toBeVisible()
       await expect(page.getByText(/signalé épuisé/)).toHaveCount(0)
     } finally {
       await cuisineActor.close()

@@ -207,7 +207,7 @@ Les écrans **Connexion** et **Inscription** proposent un bouton officiel **Cont
 1. Dans [Google Cloud Console](https://console.cloud.google.com/), créez (ou sélectionnez) un projet.
 2. Configurez l'**écran de consentement OAuth** : type *Externe*, nom de l'application, e-mail d'assistance, scopes `openid`, `email`, `profile`.
 3. Dans **API et services → Identifiants**, créez un **ID client OAuth 2.0** de type **Application Web**.
-4. Ajoutez l'origine JavaScript autorisée `http://localhost:5173` (et l'adresse de production le cas échéant). Aucune URL de redirection n'est nécessaire.
+4. Dans **Origines JavaScript autorisées**, ajoutez `http://localhost:5173` (et l'adresse de production le cas échéant). Laissez **URI de redirection autorisés** vide : l'application utilise le flux « Sign in with Google » par jeton d'identité (popup), sans redirection OAuth.
 5. Copiez l'identifiant client dans les deux fichiers `.env` :
 
    ```env
@@ -229,7 +229,10 @@ Les écrans **Connexion** et **Inscription** proposent un bouton officiel **Cont
 ```bash
 mysql -u root -p < database/migrations/001_google_auth.sql
 mysql -u root -p < database/migrations/002_user_email_login.sql
+mysql -u root -p < database/migrations/003_readme_demo_users.sql
 ```
+
+`003_readme_demo_users.sql` aligne les comptes sur la liste ci-dessous (rôles, statuts et mots de passe), sans toucher aux comptes créés par les tests E2E (`*@varyco.test`). Il est idempotent : il peut être rejoué sans créer de doublons.
 
 ## Prisma
 
@@ -278,6 +281,45 @@ Depuis `server/` :
 | `npm run prisma:sync` | Enchaîne `pull` → `generate` → `push` |
 | `npm run prisma:studio` | Ouvre Prisma Studio |
 | `npm run prisma:validate` | Valide le schéma Prisma |
+
+## Tests E2E (Playwright)
+
+La suite E2E couvre l'interface réelle, l'API Express et la base MySQL (aucune API mockée).
+
+Prérequis :
+
+1. MySQL/MariaDB démarré et base seedée.
+2. API sur <http://localhost:5000> (`cd server && npm run dev`).
+3. Dépendances et navigateur Playwright installés :
+
+```bash
+cd client
+npm install
+npx playwright install chromium
+```
+
+Lancement :
+
+```bash
+cd client
+npm run test:e2e          # suite complète, séquentielle (workers: 1)
+npm run test:e2e:headed   # avec navigateur visible
+npm run test:e2e:ui       # mode interactif
+npm run test:e2e:report   # rapport HTML du dernier run
+```
+
+Le serveur Vite est démarré automatiquement par Playwright (`webServer`). La suite utilise une table dédiée (n° 900), crée ses propres comptes via l'API et nettoie les données à la fin.
+
+Configuration optionnelle par variables d'environnement : `E2E_BASE_URL`, `E2E_API_URL`, `E2E_ADMIN_EMAIL`, `E2E_ADMIN_PASSWORD`.
+
+Les défauts applicatifs encore ouverts sont documentés par des tests marqués `test.fail()` : ils apparaissent en échec attendu et ne cassent pas la CI.
+
+Défauts connus détectés par la suite :
+
+- La cuisine (carte de commande) et la salle (carte « prête ») affichent l'identifiant interne de la table au lieu de son numéro ; le reçu et le bandeau d'addition font de même.
+- Le backend ignore la taxe saisie et applique systématiquement 18 % (`server/src/services/paymentService.js`).
+- Sur le reçu, un caissier voit `Serveur —` : le nom du serveur nécessite la liste des utilisateurs, réservée à l'administrateur.
+- Le toast de disponibilité d'un article décrit l'état précédent (message inversé).
 
 ## Rôles et cycle de vie d'une commande
 

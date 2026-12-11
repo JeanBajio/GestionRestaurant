@@ -18,6 +18,13 @@ CREATE TABLE users (
   statut_compte ENUM('en_attente', 'actif', 'inactif') NOT NULL DEFAULT 'en_attente',
   tentatives_echec TINYINT UNSIGNED NOT NULL DEFAULT 0,
   bloque_jusqua DATETIME NULL,
+  -- Vérification de l'adresse e-mail par code OTP (Mailpit en développement).
+  email_verifie TINYINT(1) NOT NULL DEFAULT 0,
+  otp_hash VARCHAR(255) NULL,
+  otp_expire_le DATETIME NULL,
+  otp_envoye_le DATETIME NULL,
+  otp_tentatives TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  otp_envois TINYINT UNSIGNED NOT NULL DEFAULT 0,
   cree_le TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   UNIQUE KEY uk_users_login (login),

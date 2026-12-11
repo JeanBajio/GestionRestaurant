@@ -22,6 +22,8 @@ export const EMPTY_HISTORY_FILTERS: HistoryFilters = {
 }
 
 const DEFAULT_TAB: HistoryTab = "Commandes"
+const ORDER_STATUSES = ["envoyee", "recue", "en_preparation", "pret", "servie", "payee", "annulee"]
+const PAYMENT_STATUSES = ["valide", "annule"]
 
 const PARAM_KEYS: Record<keyof HistoryFilters, string> = {
   tab: "h_tab",
@@ -61,8 +63,13 @@ function normalizeFilters(filters: HistoryFilters): HistoryFilters {
     next.from = next.to
     next.to = from
   }
-  // Un statut de paiement n'a aucun sens pour les commandes (et inversement).
-  if (next.tab === "Paiements" && next.statut && !["valide", "annule"].includes(next.statut)) {
+  // Un statut de paiement n'a aucun sens pour les commandes (et inversement) :
+  // sans ce nettoyage, le <select> ne correspondrait à aucune option et le
+  // filtre invisible renverrait zéro résultat.
+  if (next.tab === "Paiements" && next.statut && !PAYMENT_STATUSES.includes(next.statut)) {
+    next.statut = ""
+  }
+  if (next.tab === "Commandes" && next.statut && !ORDER_STATUSES.includes(next.statut)) {
     next.statut = ""
   }
   return next

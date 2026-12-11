@@ -4,12 +4,32 @@ export async function preparePage(page: Page) {
   await page.route("https://accounts.google.com/**", (route) => route.abort())
 }
 
-/** Connexion via le formulaire réel (e-mail + mot de passe). */
+/**
+ * Connexion via le formulaire réel (e-mail + mot de passe).
+ *
+ * Attend la fin de l'appel /auth/login : sans cela, un `page.goto()` immédiat
+ * peut interrompre la navigation déclenchée par la connexion et retomber sur
+ * l'écran de connexion.
+ */
 export async function loginAs(page: Page, email: string, password: string) {
   await page.goto("/connexion")
   await page.getByLabel("Adresse e-mail", { exact: true }).fill(email)
   await page.getByLabel("Mot de passe", { exact: true }).fill(password)
+
+  const loginResponse = page.waitForResponse(
+    (response) =>
+      response.url().includes("/api/auth/login") &&
+      response.request().method() === "POST",
+  )
   await page.getByRole("button", { name: /Se connecter/ }).click()
+  const response = await loginResponse
+
+  // En cas de succès, la session est écrite immédiatement dans sessionStorage.
+  if (response.ok()) {
+    await expect
+      .poll(() => page.evaluate(() => sessionStorage.getItem("auth_token")))
+      .not.toBeNull()
+  }
 }
 
 /** Déconnexion via le menu latéral + confirmation. */

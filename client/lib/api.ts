@@ -3,12 +3,12 @@ export type RequestedRole = "serveur" | "cuisinier" | "caissier"
 export type OrderStatus = "envoyee" | "recue" | "en_preparation" | "pret" | "servie" | "payee" | "annulee"
 export type AccountStatus = "en_attente" | "actif" | "inactif"
 
-export type User = { id: number; name: string; login: string; email?: string | null; role: Role; status: AccountStatus; roleDemande?: RequestedRole | null; online?: boolean }
+export type User = { id: number; name: string; login: string; email?: string | null; role: Role; status: AccountStatus; roleDemande?: RequestedRole | null; online?: boolean; createdAt?: number | null }
 export type Category = { id: number; name: string }
 export type Item = { id: number; name: string; price: number; categoryId: number; description: string; available: boolean; image: string; special?: boolean }
-export type Line = { itemId: number; quantity: number; note: string; unitPrice: number }
+export type Line = { itemId: number; quantity: number; note: string; unitPrice: number; name?: string }
 export type Order = { id: number; tableId: number; waiterId: number; status: OrderStatus; lines: Line[]; createdAt: number; note?: string }
-export type Payment = { id: number; orderId: number; tableId?: number; amount: number; subtotal?: number; discount: number; tax: number; method: string; date: string; receipt: string; status: "valide" | "annule" }
+export type Payment = { id: number; orderId: number; tableId?: number; amount: number; subtotal?: number; discount: number; tax: number; method: string; date: string; receipt: string; status: "valide" | "annule"; items?: Line[] }
 export type Table = { id: number; number: number; seats: number }
 export type AuditEntry = { id: number; date: string; user: string; action: string; detail: string }
 
@@ -229,6 +229,7 @@ const toUser = (raw: any): User => ({
   status: (raw?.statut_compte ?? raw?.status ?? "actif") as AccountStatus,
   roleDemande: (raw?.role_demande ?? raw?.requestedRole ?? null) as RequestedRole | null,
   online: Boolean(raw?.en_ligne ?? raw?.online ?? false),
+  createdAt: raw?.cree_le ? new Date(raw.cree_le).getTime() : (raw?.createdAt ?? null),
 })
 
 const toItem = (raw: any): Item => {
@@ -257,6 +258,7 @@ const toLine = (raw: any): Line => ({
   quantity: Number(raw?.quantite ?? raw?.quantity ?? 1),
   note: safeString(raw?.remarque ?? raw?.note ?? ""),
   unitPrice: Number(raw?.prix_unitaire ?? raw?.unitPrice ?? raw?.price ?? 0),
+  name: safeString(raw?.nom ?? raw?.name ?? "") || undefined,
 })
 
 const toOrder = (raw: any): Order => ({
@@ -299,6 +301,7 @@ const toPayment = (raw: any): Payment => {
     date: safeString(raw?.paye_le ?? raw?.date ?? raw?.createdAt ?? new Date().toISOString()),
     receipt: safeString(raw?.numero_recu ?? raw?.receipt ?? `REC-${Date.now()}`),
     status: raw?.statut === "annule" ? "annule" : "valide",
+    items: Array.isArray(raw?.items) ? raw.items.map(toLine) : undefined,
   }
 }
 
@@ -341,6 +344,9 @@ export const api = {
     me: async () => {
       const response = await request<{ user: any }>('/auth/me', {}, { requireAuth: true, logoutOn401: false, silentError: true })
       return { user: toUser(response.user) }
+    },
+    deleteAccount: async () => {
+      return request<{ message: string }>('/auth/me', { method: 'DELETE' }, { requireAuth: true, logoutOn401: false, silentError: true })
     },
     login: async (email: string, password: string) => {
       const response = await request<{ token: string; user: any }>('/auth/login', {

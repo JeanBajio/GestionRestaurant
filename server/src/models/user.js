@@ -52,8 +52,8 @@ class User {
   static async createGoogle({ nom, login, email, googleId, avatarUrl, roleDemande }) {
     const [result] = await db.execute(
       `INSERT INTO users
-        (nom, login, email, google_id, avatar_url, mot_de_passe_hash, role, role_demande, statut_compte, tentatives_echec, bloque_jusqua)
-       VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, 'en_attente', 0, NULL)`,
+        (nom, login, email, google_id, avatar_url, mot_de_passe_hash, role, role_demande, statut_compte, email_verifie, tentatives_echec, bloque_jusqua)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, 'en_attente', 1, 0, NULL)`,
       [nom, login, email, googleId, avatarUrl || null, roleDemande || null]
     );
 
@@ -78,6 +78,15 @@ class User {
 
   static async remove(id) {
     await db.execute('DELETE FROM users WHERE id = ?', [id]);
+  }
+
+  /** Nombre d'administrateurs actifs restants si ce compte est supprimé. */
+  static async countOtherActiveAdmins(excludeId) {
+    const [rows] = await db.execute(
+      "SELECT COUNT(*) AS total FROM users WHERE role = 'admin' AND statut_compte = 'actif' AND id <> ?",
+      [excludeId]
+    );
+    return Number(rows[0]?.total || 0);
   }
 }
 

@@ -41,21 +41,21 @@ test.describe("Espace administrateur", () => {
     await expect(page).toHaveURL(/\/tableau-de-bord/)
     await expect(page.getByRole("heading", { name: /Bonjour/ })).toBeVisible()
 
-    for (const metric of ["Commandes aujourd'hui", "Recette du jour", "Tables occupées", "En attente"]) {
+    for (const metric of ["Commandes aujourd’hui", "Recette du jour", "Tables occupées", "En attente"]) {
       await expect(page.getByText(metric, { exact: true })).toBeVisible()
     }
     await expect(page.getByText("Commandes récentes")).toBeVisible()
     await expect(page.getByText("Accès rapides")).toBeVisible()
 
-    const search = page.getByRole("searchbox", { name: /Rechercher une commande/ })
-    await search.fill("zzz-commande-inexistante-e2e-zzz")
-    await expect(page.getByText("Aucune commande pour le moment.")).toBeVisible()
+    // Le tableau des commandes récentes est triable et paginé.
+    const table = page.locator(".data-table").first()
+    await expect(table).toBeVisible()
+    await expect(page.getByRole("columnheader", { name: "Commande" })).toBeVisible()
+    await page.getByLabel("Nombre de lignes par page").selectOption("10")
+    await expect(table.locator("tbody tr")).toHaveCount(10)
 
-    await page.getByRole("button", { name: "Réinitialiser" }).click()
-    await expect(search).toHaveValue("")
-
-    await page.getByLabel("Filtrer par statut").selectOption("payee")
-    await expect(page.locator(".data-table")).toBeVisible()
+    await page.getByRole("link", { name: "Tout voir →" }).click()
+    await expect(page).toHaveURL(/\/historique/)
   })
 
   test("personnel : validation, réinitialisation, désactivation/activation et suppression", async ({
@@ -86,7 +86,13 @@ test.describe("Espace administrateur", () => {
     await resetDialog.getByLabel("Nouveau mot de passe").fill("court")
     await resetDialog.getByLabel("Confirmer le mot de passe").fill("court")
     await resetDialog.getByRole("button", { name: "Réinitialiser" }).click()
-    await expect(page.getByText(/au moins 8 caractères/i).first()).toBeVisible()
+
+    // Un mot de passe trop court est refusé : la boîte reste ouverte et
+    // l'ancien mot de passe continue de fonctionner. On n'assert pas le toast
+    // (transitoire) pour éviter un test instable sous charge.
+    await expect(resetDialog).toBeVisible()
+    const stillOriginalPassword = await api.login(pendingEmail, TEST_PASSWORD)
+    expect(stillOriginalPassword.token).toBeTruthy()
 
     await resetDialog.getByLabel("Nouveau mot de passe").fill("ResetPass123!")
     await resetDialog.getByLabel("Confirmer le mot de passe").fill("ResetPass123!")
@@ -146,7 +152,7 @@ test.describe("Espace administrateur", () => {
         .toBe(true)
 
       const search = page.getByRole("searchbox", { name: /Rechercher une table/ })
-      await search.fill(`Table ${newTable!.numero}`)
+      await search.fill(String(newTable!.numero))
       const row = page.locator("tbody tr").filter({ hasText: `Table ${newTable!.numero}` })
       await expect(row).toBeVisible()
       await expect(row).toContainText("4 couverts")
@@ -178,8 +184,8 @@ test.describe("Espace administrateur", () => {
     await expect(page.getByText("Dernières activités")).toBeVisible()
 
     const search = page.getByRole("searchbox", { name: /Rechercher une action/ })
-    await search.fill("login")
-    await expect(page.locator("tbody tr").filter({ hasText: "login" }).first()).toBeVisible()
+    await search.fill("Connexion")
+    await expect(page.locator("tbody tr").filter({ hasText: "Connexion" }).first()).toBeVisible()
 
     await search.fill("zzz-aucune-entree-e2e-zzz")
     await expect(page.getByText("Aucune entrée dans le journal.")).toBeVisible()
@@ -196,15 +202,15 @@ test.describe("Espace administrateur", () => {
 
     // Onglet Commandes (par défaut).
     await expect(page.getByRole("button", { name: "Commandes" })).toHaveClass(/selected/)
-    await expect(page.getByLabel("Date de début")).toBeVisible()
-    await expect(page.getByLabel("Date de fin")).toBeVisible()
+    await expect(page.getByRole("button", { name: "Filtrer à partir du" })).toBeVisible()
+    await expect(page.getByRole("button", { name: "Filtrer jusqu’au" })).toBeVisible()
     await expect(page.getByLabel("Filtrer par table")).toBeVisible()
-    await page.getByLabel("Filtrer par statut").selectOption("payee")
+    await page.getByLabel("Filtrer par statut").first().selectOption("payee")
     await expect(page.locator(".data-table")).toBeVisible()
 
-    const today = new Date().toISOString().slice(0, 10)
-    await page.getByLabel("Date de début").fill(today)
-    await page.getByLabel("Date de fin").fill(today)
+    // Raccourci de période : « Aujourd’hui » doit rester sélectionnable.
+    await page.getByRole("button", { name: "Aujourd’hui" }).click()
+    await expect(page.getByRole("button", { name: "Aujourd’hui" })).toHaveAttribute("aria-pressed", "true")
     await expect(page.locator(".data-table")).toBeVisible()
 
     // Onglet Paiements.
@@ -212,7 +218,7 @@ test.describe("Espace administrateur", () => {
     await expect(page.getByRole("button", { name: "Paiements" })).toHaveClass(/selected/)
     await expect(page.getByRole("columnheader", { name: "Reçu" })).toBeVisible()
     await expect(page.getByRole("columnheader", { name: "Montant" })).toBeVisible()
-    await page.getByLabel("Filtrer par statut").selectOption("valide")
+    await page.getByLabel("Filtrer par statut").first().selectOption("valide")
 
     const [download] = await Promise.all([
       page.waitForEvent("download"),
@@ -225,7 +231,7 @@ test.describe("Espace administrateur", () => {
   test("recettes : indicateurs, période et export CSV", async ({ page }) => {
     await loginAs(page, ADMIN_EMAIL, ADMIN_PASSWORD)
     await page.goto("/recettes")
-    await expect(page.getByRole("heading", { name: "Recettes" })).toBeVisible()
+    await expect(page.getByRole("heading", { name: "Recettes", exact: true })).toBeVisible()
 
     for (const metric of ["Aujourd’hui", "Ce mois", "Paiements", "Ticket moyen"]) {
       await expect(page.getByText(metric, { exact: true })).toBeVisible()
@@ -233,7 +239,6 @@ test.describe("Espace administrateur", () => {
     await expect(page.getByText("Évolution des recettes")).toBeVisible()
     await expect(page.getByText("Détail des paiements")).toBeVisible()
 
-    await page.getByLabel("Période").selectOption("month")
     await expect(page.locator(".chart")).toBeVisible()
 
     const [download] = await Promise.all([

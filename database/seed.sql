@@ -52,6 +52,10 @@ INSERT IGNORE INTO users (id, nom, login, email, google_id, avatar_url, mot_de_p
 (23, 'Njaka Rasoanaivo', 'njaka', 'njaka@varyco.mg', NULL, NULL, '$2b$10$NvnKK8oUnYlNIoKcYQc79OCAoZT41ATDxvhHg3jAh25pIwTKie6UK', 'serveur', NULL, 'actif', 0, NULL, TIMESTAMP(CURDATE() - INTERVAL 170 DAY, '11:10:00')),
 (24, 'Fara Ramanantsoa', 'fara', 'fara@varyco.mg', NULL, NULL, '$2b$10$NvnKK8oUnYlNIoKcYQc79OCAoZT41ATDxvhHg3jAh25pIwTKie6UK', 'serveur', NULL, 'actif', 0, NULL, TIMESTAMP(CURDATE() - INTERVAL 160 DAY, '11:20:00'));
 
+-- Les comptes de démonstration sont considérés comme déjà vérifiés (ils ont
+-- été créés avant la mise en place de la vérification OTP).
+UPDATE users SET email_verifie = 1 WHERE email LIKE '%@varyco.mg';
+
 SET @u_admin = (SELECT id FROM users WHERE email = 'admin@varyco.mg');
 SET @u_miora = (SELECT id FROM users WHERE email = 'serveur@varyco.mg');
 SET @u_hery = (SELECT id FROM users WHERE email = 'cuisine@varyco.mg');

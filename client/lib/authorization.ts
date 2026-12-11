@@ -19,7 +19,7 @@ export const PUBLIC_ROUTES = new Set(["/", "/connexion", "/inscription"])
 export const GUEST_ONLY_ROUTES = new Set(["/", "/connexion", "/inscription"])
 
 /** Routes qui exigent une session, sans restriction de rôle. */
-export const AUTH_ONLY_ROUTES = new Set(["/en-attente", "/reinitialiser"])
+export const AUTH_ONLY_ROUTES = new Set(["/en-attente", "/reinitialiser", "/profil"])
 
 type RouteRule = { prefix: string; roles: Role[] }
 

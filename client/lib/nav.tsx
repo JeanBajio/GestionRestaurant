@@ -19,7 +19,13 @@ export function useRouter() {
   }
 }
 
-export function Link({ href, children, className, ...props }: { href: string; children: React.ReactNode; className?: string }) {
+type LinkProps = Omit<React.ComponentProps<typeof RouterLink>, "to" | "children" | "className"> & {
+  href: string
+  children: React.ReactNode
+  className?: string
+}
+
+export function Link({ href, children, className, ...props }: LinkProps) {
   return (
     <RouterLink to={href} className={className} {...props}>
       {children}

@@ -6,6 +6,7 @@ const AppError = require('../utils/AppError');
 const env = require('../config/env');
 const sockets = require('../sockets');
 const googleAuthService = require('./googleAuthService');
+const otpService = require('./otpService');
 
 const allowedRequestedRoles = ['serveur', 'cuisinier', 'caissier'];
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -60,6 +61,7 @@ const createSession = async (user, provider = 'password') => {
       role: user.role,
       statut_compte: user.statut_compte,
       email: user.email || null,
+      cree_le: user.cree_le || null,
     },
   };
 };
@@ -131,7 +133,64 @@ const authService = {
       role_demande: user.role_demande,
     });
 
-    return user;
+    // Le compte reste inutilisable tant que le code reçu par e-mail n'a pas
+    // été saisi. Si l'envoi échoue (SMTP arrêté), le compte existe toutefois et
+    // le client peut proposer un renvoi depuis l'écran de vérification.
+    let emailVerificationSent = true;
+    try {
+      await otpService.issue(user, { reason: 'register' });
+    } catch (error) {
+      emailVerificationSent = false;
+    }
+
+    return { ...user, email_verification_sent: emailVerificationSent };
+  },
+
+  verifyEmail: async ({ email, code }) => {
+    const cleanEmail = otpService.normalizeEmail(email);
+    if (!cleanEmail) {
+      throw new AppError('Adresse e-mail requise', 400);
+    }
+
+    const user = await User.findByEmail(cleanEmail);
+    if (!user) {
+      // Message volontairement générique : on ne confirme pas l'existence d'un
+      // compte à partir d'un code saisi au hasard.
+      throw new AppError('Code invalide ou expiré', 400);
+    }
+
+    const result = await otpService.verify(user, code);
+
+    return {
+      message: result.alreadyVerified
+        ? 'Cette adresse e-mail est déjà vérifiée'
+        : 'Adresse e-mail vérifiée',
+      verified: true,
+      statut_compte: user.statut_compte,
+    };
+  },
+
+  resendEmailCode: async ({ email }) => {
+    const cleanEmail = otpService.normalizeEmail(email);
+    if (!cleanEmail) {
+      throw new AppError('Adresse e-mail requise', 400);
+    }
+
+    const user = await User.findByEmail(cleanEmail);
+    if (!user) {
+      throw new AppError("Aucun compte n'est associé à cette adresse e-mail", 404);
+    }
+
+    if (Number(user.email_verifie) === 1) {
+      throw new AppError('Cette adresse e-mail est déjà vérifiée', 409);
+    }
+
+    const info = await otpService.issue(user, { reason: 'resend' });
+
+    return {
+      message: 'Un nouveau code vous a été envoyé',
+      ...info,
+    };
   },
 
   getCurrentUser: async (userId) => {
@@ -155,7 +214,35 @@ const authService = {
       role: user.role,
       statut_compte: user.statut_compte,
       email: user.email || null,
+      cree_le: user.cree_le || null,
     };
+  },
+
+  /** Suppression du compte par son propriétaire, depuis son profil. */
+  deleteAccount: async (userId) => {
+    const user = await User.findById(userId);
+    if (!user) {
+      throw new AppError('Utilisateur introuvable', 404);
+    }
+
+    // Ne jamais laisser l'établissement sans administrateur actif.
+    if (user.role === 'admin') {
+      const remainingAdmins = await User.countOtherActiveAdmins(userId);
+      if (remainingAdmins === 0) {
+        throw new AppError('Impossible de supprimer le dernier compte administrateur actif', 409);
+      }
+    }
+
+    // Journalisé avant la suppression : la clé étrangère passe ensuite à NULL,
+    // mais l'entrée d'audit conserve le détail de l'opération.
+    await auditService.log(user.id, 'user_delete_self', 'users', {
+      login: user.login,
+      email: user.email || null,
+    });
+
+    await User.remove(userId);
+
+    return { message: 'Compte supprimé' };
   },
 
   changePassword: async ({ userId, ancien_mot_de_passe, nouveau_mot_de_passe, oldPassword, newPassword }) => {
@@ -219,6 +306,14 @@ const authService = {
     const blockedUntil = user.bloque_jusqua ? new Date(user.bloque_jusqua) : null;
     if (blockedUntil && blockedUntil > now) {
       throw new AppError('Compte temporairement bloqué pendant 15 minutes', 423);
+    }
+
+    // L'adresse doit avoir été confirmée par le code OTP avant toute connexion.
+    if (user.email && Number(user.email_verifie) !== 1) {
+      throw new AppError(
+        "Votre adresse e-mail n'est pas encore vérifiée. Saisissez le code reçu par e-mail.",
+        403
+      );
     }
 
     if (user.statut_compte === 'en_attente') {

@@ -61,6 +61,13 @@ const userService = {
     const user = await User.findById(id);
     if (!user) throw new AppError('Utilisateur introuvable', 404);
 
+    if (user.email && Number(user.email_verifie) === 0) {
+      throw new AppError(
+        "Ce membre doit d'abord vérifier son adresse e-mail avant la validation de son compte",
+        409
+      );
+    }
+
     // Plusieurs caissiers actifs sont autorisés (pas de limite).
 
     const updated = await User.update(id, {

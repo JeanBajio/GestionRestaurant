@@ -81,15 +81,14 @@ test.describe("Inscription et validation des comptes", () => {
     await page.getByRole("button", { name: "Retour à la connexion" }).click()
     await expect(page).toHaveURL(/\/connexion/)
 
-    // Tant que l'admin n'a pas validé, la connexion est refusée.
+    // Tant que l'admin n'a pas validé, la connexion est refusée : l'utilisateur
+    // reste sur l'écran de connexion avec un message explicite, sans session.
     await loginAs(page, email, TEST_PASSWORD)
-    await expect(page).toHaveURL(/\/en-attente/)
-    await expect(page.getByRole("heading", { name: "Un petit instant…" })).toBeVisible()
-    await expect(page.getByText("COMPTE EN ATTENTE")).toBeVisible()
-
-    // Déconnexion pour revenir à un état neutre.
-    await page.getByRole("button", { name: "Se déconnecter" }).click()
     await expect(page).toHaveURL(/\/connexion/)
+    await expect(page.getByText(/en attente de validation/i).first()).toBeVisible()
+    await expect
+      .poll(() => page.evaluate(() => sessionStorage.getItem("auth_token")))
+      .toBeNull()
 
     // Validation par l'administrateur depuis l'écran Personnel.
     const admin = await createActor(browser)

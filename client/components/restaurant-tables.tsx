@@ -10,23 +10,6 @@ const tableHelper = createColumnHelper<typeof dataTableFeatures, RestaurantTable
 const userHelper = createColumnHelper<typeof dataTableFeatures, User>()
 const auditHelper = createColumnHelper<typeof dataTableFeatures, AuditEntry>()
 
-const orderStatusFilters: DataTableFilterDef = {
-  id: "status",
-  label: "Statut",
-  type: "select",
-  options: Object.entries(statusInfo).map(([value, info]) => ({ value, label: info.label })),
-}
-
-const paymentStatusFilter: DataTableFilterDef = {
-  id: "status",
-  label: "Statut",
-  type: "select",
-  options: [
-    { value: "valide", label: "Validé" },
-    { value: "annule", label: "Annulé" },
-  ],
-}
-
 function waiterFilter(orders: Order[], users: User[]): DataTableFilterDef {
   const names = Array.from(
     new Set(orders.map((order) => users.find((user) => user.id === order.waiterId)?.name || "Serveur")),
@@ -64,6 +47,17 @@ function formatTime(timestamp: number) {
 
 function formatDate(timestamp: string | number) {
   return new Date(timestamp).toLocaleString("fr-FR")
+}
+
+/** Date et heure : l'historique couvre plusieurs jours, l'heure seule est ambiguë. */
+function formatDateTime(timestamp: string | number) {
+  return new Date(timestamp).toLocaleString("fr-FR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  })
 }
 
 function methodFilters(payments: Payment[]): DataTableFilterDef {
@@ -158,9 +152,9 @@ export function HistoryOrdersTable({
     }),
     orderHelper.accessor((row) => row.createdAt, {
       id: "time",
-      header: "Heure",
+      header: "Date & heure",
       filterFn: "dateIs",
-      cell: (info) => formatTime(info.getValue()),
+      cell: (info) => formatDateTime(info.getValue()),
     }),
     orderHelper.accessor("status", {
       header: "Statut",
@@ -194,7 +188,7 @@ export function HistoryOrdersTable({
       emptyMessage="Aucune commande trouvée avec ces filtres."
       initialPageSize={10}
       initialSorting={[{ id: "time", desc: true }]}
-      filters={[orderStatusFilters, waiterFilter(orders, users), { id: "time", label: "Date de commande", type: "date" }]}
+      filters={[waiterFilter(orders, users), { id: "time", label: "Date de commande", type: "date" }]}
       loading={loading}
     />
   )
@@ -256,7 +250,7 @@ export function HistoryPaymentsTable({
       emptyMessage="Aucun paiement trouvé avec ces filtres."
       initialPageSize={10}
       initialSorting={[{ id: "date", desc: true }]}
-      filters={[methodFilters(payments), paymentStatusFilter, { id: "date", label: "Date de paiement", type: "date" }]}
+      filters={[methodFilters(payments), { id: "date", label: "Date de paiement", type: "date" }]}
       loading={loading}
     />
   )
@@ -522,6 +516,35 @@ export function StaffTable({
   )
 }
 
+const AUDIT_ACTION_COLORS: Record<string, string> = {
+  "Inscription": "teal",
+  "Connexion": "green",
+  "Échec de connexion": "amber",
+  "Compte bloqué": "red",
+  "Mot de passe modifié": "amber",
+  "Compte validé": "green",
+  "Compte modifié": "blue",
+  "Compte désactivé": "slate",
+  "Compte supprimé": "red",
+  "Commande créée": "blue",
+  "Statut commande": "violet",
+  "Commande annulée": "red",
+  "Article ajouté": "teal",
+  "Paiement encaissé": "green",
+  "Paiement annulé": "red",
+  "Table créée": "green",
+  "Table modifiée": "blue",
+  "Table supprimée": "red",
+  "Article créé": "green",
+  "Article modifié": "blue",
+  "Article supprimé": "red",
+}
+
+function AuditActionBadge({ action }: { action: string }) {
+  const color = AUDIT_ACTION_COLORS[action] ?? "slate"
+  return <span className={`status status-${color} audit-action-badge`}><i />{action}</span>
+}
+
 export function AuditTable({ entries, loading = false }: { entries: AuditEntry[]; loading?: boolean }) {
   const columns = [
     auditHelper.accessor("date", {
@@ -537,7 +560,7 @@ export function AuditTable({ entries, loading = false }: { entries: AuditEntry[]
     auditHelper.accessor("action", {
       header: "Action",
       filterFn: "equalsString",
-      cell: (info) => <span className="audit-action-cell">{info.getValue()}</span>,
+      cell: (info) => <AuditActionBadge action={info.getValue()} />,
     }),
     auditHelper.accessor("detail", {
       header: "Détail",

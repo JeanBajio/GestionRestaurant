@@ -141,6 +141,12 @@ model users {
   statut_compte     users_statut_compte @default(en_attente)
   tentatives_echec  Int                 @default(0) @db.UnsignedTinyInt
   bloque_jusqua     DateTime?           @db.DateTime(0)
+  email_verifie     Boolean             @default(false) @db.TinyInt
+  otp_hash          String?             @db.VarChar(255)
+  otp_expire_le     DateTime?           @db.DateTime(0)
+  otp_envoye_le     DateTime?           @db.DateTime(0)
+  otp_tentatives    Int                 @default(0) @db.UnsignedTinyInt
+  otp_envois        Int                 @default(0) @db.UnsignedTinyInt
   cree_le           DateTime            @default(now()) @db.Timestamp(0)
   audit_log         audit_log[]
   orders            orders[]

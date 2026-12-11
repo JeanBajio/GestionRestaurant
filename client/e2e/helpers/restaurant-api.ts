@@ -243,6 +243,22 @@ export class RestaurantApi {
     return this.req<RawPayment[]>("GET", "/history/payments", undefined, effectiveToken)
   }
 
+  /** Encaisse directement via l'API (préparation de scénarios de reçu). */
+  async createPayment(payload: { tableId: number; mode?: string; remise?: number; taxe?: number }) {
+    const token = await this.adminToken()
+    return this.req<RawPayment>(
+      "POST",
+      "/bills/payments",
+      {
+        table_id: payload.tableId,
+        mode: payload.mode ?? "especes",
+        remise: payload.remise ?? 0,
+        taxe: payload.taxe ?? 0,
+      },
+      token,
+    )
+  }
+
   async cancelPayment(id: number, motif = "Nettoyage E2E") {
     const token = await this.adminToken()
     await this.req("PATCH", `/bills/payments/${id}/cancel`, { motif }, token)

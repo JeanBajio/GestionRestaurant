@@ -214,7 +214,7 @@ export function DataTable<TData extends RowData>({
   const resetAll = () => reset()
 
   return (
-    <div className={cn("data-table flex flex-col gap-4", className)} aria-busy={loading || undefined}>
+    <div className={cn("data-table flex min-w-0 flex-col gap-4", className)} aria-busy={loading || undefined}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
           {enableGlobalFilter && (
@@ -286,7 +286,7 @@ export function DataTable<TData extends RowData>({
         </div>
       )}
 
-      <div className="table-wrap overflow-x-auto rounded-xl border border-border">
+      <div className="table-wrap min-w-0 overflow-x-auto rounded-xl border border-border">
         <table className="data-table-grid w-full border-collapse whitespace-nowrap">
           <thead>
             {table.getHeaderGroups().map((headerGroup) => (
@@ -368,7 +368,7 @@ export function DataTable<TData extends RowData>({
           {loading ? "—" : `${rangeStart}–${rangeEnd} sur ${totalRows}`}
         </span>
 
-        <div className="flex items-center justify-center gap-1" role="group" aria-label="Pagination">
+        <div className="flex flex-wrap items-center justify-center gap-1" role="group" aria-label="Pagination">
           <Button type="button" variant="outline" size="icon-sm" onClick={() => table.firstPage()} disabled={!table.getCanPreviousPage()} aria-label="Première page" title="Première page">
             <ChevronsLeft />
           </Button>

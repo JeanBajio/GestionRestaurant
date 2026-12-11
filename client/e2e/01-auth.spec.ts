@@ -110,6 +110,21 @@ test.describe("Authentification", () => {
       .toBeNull()
   })
 
+  test("le nom dans la barre latérale ouvre la page de profil", async ({ page }) => {
+    await loginAs(page, user.email, user.password)
+    await expect(page).toHaveURL(/\/salle/)
+
+    await page.locator(".user-chip").click()
+    await expect(page).toHaveURL(/\/profil/)
+    await expect(page.getByRole("heading", { name: "Mon profil" })).toBeVisible()
+    await expect(page.getByText(user.name, { exact: true }).first()).toBeVisible()
+    await expect(page.getByText(user.email, { exact: true }).first()).toBeVisible()
+
+    // Le raccourci de sécurité mène au formulaire de changement de mot de passe.
+    await page.getByRole("link", { name: /Changer mon mot de passe/i }).click()
+    await expect(page).toHaveURL(/\/reinitialiser/)
+  })
+
   test("modification du mot de passe depuis l'espace personnel", async ({ page }) => {
     const newPassword = "NouveauPass123!"
 
